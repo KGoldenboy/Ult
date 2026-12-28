@@ -122,15 +122,19 @@ Every single hardware-specific constant in `ult` is localized to these **4 place
 
 ### Verified results on GTX 1080 8 GB (`sm_61`, 130 W, CUDA 12.8, Arch Linux)
 
-Measured on the real GPU (`LFM3-1.7B-Q4_K_M.gguf`, 3-run medians, `PARITY CHECK: EXACT MATCH`):
+Measured on the real GPU (`LFM3-1.7B-Q4_K_M.gguf`; decode/prefill/Pulse rows are 3-pair interleaved ABBA medians vs `/tmp/ult_base_sm61/` baseline, 6 runs/variant, `PARITY CHECK: EXACT MATCH`):
 
 | Workload | Verified result |
 |---|---|
-| `LFM3-1.7B-Q4_K_M` decode B=1, `f16` KV (CUDA Graph) | **196.24 tok/s** median, `EXACT 128/128` |
-| `LFM3-1.7B-Q4_K_M` decode B=1, `q8_0` KV (DP4A) | **196.34 tok/s** median, `EXACT 128/128` |
+| `LFM3-1.7B-Q4_K_M` decode B=1, `f16` KV (CUDA Graph) | **195.66 tok/s** median (`0.9995×` vs baseline `195.75`, unchanged), `EXACT 128/128` |
+| `LFM3-1.7B-Q4_K_M` decode B=1, `q8_0` KV (DP4A) | **195.26 tok/s** median (`0.9996×` vs baseline `195.34`, unchanged), `EXACT 128/128` |
 | `ult_serve` POSIX SSE + `Ult-Pulse` decode | **230.0 tok/s** |
 | `ult_serve` prefix cache (1,208-token prompt) | **1,024 tokens reused**, TTFT **1,806 → 283 ms (6.4×)** |
-| `ult_run --bench-prefill --ctx-fill 512` (DP4A) | **694.00 tok/s** (`3.58×` vs sequential), `cos=0.999816`, `match=EXACT` |
+| `ult_run --bench-prefill --ctx-fill 512`, `f16` KV (DP4A prefill + quad-head attention) | **2,929.59 tok/s** (`174.77 ms`, **4.281×** vs baseline), `cos=0.999802`, `match=EXACT` |
+| `ult_run --bench-prefill --ctx-fill 2048`, `f16` KV | **2,555.21 tok/s** (`801.50 ms`, **4.217×**), `cos=0.999858`, `match=EXACT` |
+| `ult_run --bench-prefill --ctx-fill 4096`, `f16` KV | **2,285.34 tok/s** (`1792.30 ms`, **3.879×**), `cos=0.999826`, `match=EXACT` |
+| `ult_run --bench-prefill --ctx-fill 512/2048/4096`, `q8_0` KV | **2,835.60 / 2,623.18 / 2,382.29 tok/s** (**4.576× / 4.372× / 4.096×**; pp512 **4.576×** warm baseline `826.52 ms` vs `~4.22×` cooler `762.04 ms`), `cos=0.999781 / 0.999874 / 0.999836`, `match=EXACT` |
+| `ult_run --bench-pulse --n-gen 128 --reps 5` (`Ult-Pulse`, 3-pair ABBA) | `f16`: **691.79 / 409.90 / 349.13 / 838.15 / 788.45 tok/s** (`code_edit / json_repeat / multi_branch_code / rag_copy / open_prose`; **+4.0% / +1.4% / +2.1% / +4.4% / +5.2%** vs baseline); `q8_0`: **694.26 / 471.29 / 338.56 / 839.78 / 784.35 tok/s** (**+3.9% / +1.3% / +1.2% / +4.2% / +4.4%**); all `EXACT` (`0 PULSE_DIFF`) |
 | `ult_bench` `ult_quant_gemv_q4k` 4096×4096 | **228.04 GB/s** (83.5 % of 273.07 GB/s STREAM) |
 | `ult_bench` `ult_w4a16_lop3_gate_up_swiglu` 8192×2048 | **242.06 GB/s** (88.6 % STREAM) |
 | `ult_bare_bench` raw CUBIN `Q4_K GEMV` (zero cudart) | **209.45 GB/s** (76.4 % STREAM), `cos=0.9999988` |
