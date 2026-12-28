@@ -1652,8 +1652,11 @@ void gqa_prefill_flash_simt_fp32_kernel(
     constexpr int kBkv  = (HD == 64) ? 64 : 32;
     constexpr int kVec  = HD / 32; /* 2 or 4 floats per lane */
 
-    __shared__ alignas(16) float s_k[kBkv][HD];
+    __shared__ alignas(16) float s_k[Q8Kv ? 1 : kBkv][Q8Kv ? 1 : HD];
     __shared__ alignas(16) float s_v[kBkv][HD];
+    __shared__ alignas(16) int8_t s_k8[Q8Kv ? kBkv : 1][Q8Kv ? HD : 1];
+    __shared__ float s_ksc[Q8Kv ? kBkv : 1];
+    __shared__ alignas(16) int8_t s_q8[kBq][GqaPair ? 2 : 1][Q8Kv ? HD : 1];
 
     const int qh0  = GqaPair ? (static_cast<int>(blockIdx.x) * 2) : static_cast<int>(blockIdx.x);
     const int tid  = static_cast<int>(threadIdx.x);
@@ -1723,9 +1726,28 @@ void gqa_prefill_flash_simt_fp32_kernel(
         }
     };
 
+    float q_scale0 = 0.0f, q_scale1 = 0.0f;
+    auto quantize_q_to_smem = [&](int head_idx, const float (&src)[kVec]) -> float {
+        float lane_sc = 0.0f;
+        const int blk_lane = lid >> 3; /* lane owns 4 contiguous dims -> block (lid*4)/32 */
+#pragma unroll
+        for (int sb = 0; sb < kVec; ++sb) {
+            const float amax = kv_q8_warp_max_abs(src[sb]);
+            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            const float sc  = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+            s_q8[wid][head_idx][sb * 32 + lid] = kv_q8_pack_i8(src[sb], inv);
+            if (blk_lane == sb) lane_sc = sc;
+        }
+        return lane_sc;
+    };
+
     if (active_m) {
         load_head_q(qh0, qv);
-        if constexpr (GqaPair) load_head_q(qh0 + 1, pv);
+        if constexpr (Q8Kv) q_scale0 = quantize_q_to_smem(0, qv);
+        if constexpr (GqaPair) {
+            load_head_q(qh0 + 1, pv);
+            if constexpr (Q8Kv) q_scale1 = quantize_q_to_smem(1, pv);
+        }
     }
 
     float m0 = -FLT_MAX, l0 = 0.0f;
@@ -1764,11 +1786,10 @@ void gqa_prefill_flash_simt_fp32_kernel(
                              (static_cast<uint32_t>(static_cast<uint8_t>(vp[b + 2])) << 16) |
                              (static_cast<uint32_t>(static_cast<uint8_t>(vp[b + 3])) << 24);
                     }
-                    const float4 kf = kv_q8_unpack_f4_scaled(ku, ksc_u);
                     const float4 vf = kv_q8_unpack_f4_scaled(vu, vsc_u);
                     const int d = c * 4;
-                    s_k[tk][d + 0] = kf.x; s_k[tk][d + 1] = kf.y;
-                    s_k[tk][d + 2] = kf.z; s_k[tk][d + 3] = kf.w;
+                    *reinterpret_cast<uint32_t*>(&s_k8[tk][d]) = ku;
+                    if (c == 0) s_ksc[tk] = ult::f16_to_f32(ksc_u);
                     s_v[tk][d + 0] = vf.x; s_v[tk][d + 1] = vf.y;
                     s_v[tk][d + 2] = vf.z; s_v[tk][d + 3] = vf.w;
                 }
@@ -1814,9 +1835,19 @@ void gqa_prefill_flash_simt_fp32_kernel(
             const int k_hi = min(tile_len, seq_len_m - t0);
             for (int tk = k_lo; tk < k_hi; ++tk) {
                 float d0 = 0.0f;
+                if constexpr (Q8Kv) {
+                    if (lid < (HD / 4)) {
+                        const uint32_t q4 = *reinterpret_cast<const uint32_t*>(&s_q8[wid][0][lid * 4]);
+                        const uint32_t k4 = *reinterpret_cast<const uint32_t*>(&s_k8[tk][lid * 4]);
+                        d0 = static_cast<float>(kv_q8_dp4a_s32(
+                                 static_cast<int32_t>(q4), static_cast<int32_t>(k4), 0)) * q_scale0;
+                    }
+                    d0 = ult::finite_or_zero(ult::warp_reduce_sum(d0)) * s_ksc[tk];
+                } else {
 #pragma unroll
-                for (int sb = 0; sb < kVec; ++sb) d0 = fmaf(qv[sb], s_k[tk][sb * 32 + lid], d0);
-                d0 = ult::finite_or_zero(ult::warp_reduce_sum(d0));
+                    for (int sb = 0; sb < kVec; ++sb) d0 = fmaf(qv[sb], s_k[tk][sb * 32 + lid], d0);
+                    d0 = ult::finite_or_zero(ult::warp_reduce_sum(d0));
+                }
                 if (d0 > m0) {
                     const float a0 = __expf(m0 - d0);
                     l0 = fmaf(l0, a0, 1.0f);
@@ -1831,9 +1862,19 @@ void gqa_prefill_flash_simt_fp32_kernel(
                 }
                 if constexpr (GqaPair) {
                     float d1 = 0.0f;
+                    if constexpr (Q8Kv) {
+                        if (lid < (HD / 4)) {
+                            const uint32_t q4 = *reinterpret_cast<const uint32_t*>(&s_q8[wid][1][lid * 4]);
+                            const uint32_t k4 = *reinterpret_cast<const uint32_t*>(&s_k8[tk][lid * 4]);
+                            d1 = static_cast<float>(kv_q8_dp4a_s32(
+                                     static_cast<int32_t>(q4), static_cast<int32_t>(k4), 0)) * q_scale1;
+                        }
+                        d1 = ult::finite_or_zero(ult::warp_reduce_sum(d1)) * s_ksc[tk];
+                    } else {
 #pragma unroll
-                    for (int sb = 0; sb < kVec; ++sb) d1 = fmaf(pv[sb], s_k[tk][sb * 32 + lid], d1);
-                    d1 = ult::finite_or_zero(ult::warp_reduce_sum(d1));
+                        for (int sb = 0; sb < kVec; ++sb) d1 = fmaf(pv[sb], s_k[tk][sb * 32 + lid], d1);
+                        d1 = ult::finite_or_zero(ult::warp_reduce_sum(d1));
+                    }
                     if (d1 > m1) {
                         const float a1 = __expf(m1 - d1);
                         l1 = fmaf(l1, a1, 1.0f);

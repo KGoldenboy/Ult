@@ -293,7 +293,10 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_t
         size_t free_b = 0, total_b = 0;
         const bool have_mem = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
         const bool low_vram = have_mem && total_b <= (8ull << 30);
-        if (!ult::can_use_ampere_tc(caps) || caps.max_smem_per_block_optin <= 49152 || low_vram) {
+        if (!ult::can_use_ampere_tc(caps)) {
+            /* sm_61 DP4A MMQ prefill: use 1024 only when enough free VRAM remains. */
+            chunk_limit = (have_mem && free_b >= (3ull << 30)) ? 1024 : 512;
+        } else if (caps.max_smem_per_block_optin <= 49152 || low_vram) {
             chunk_limit = 512;
         }
     }

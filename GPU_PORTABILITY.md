@@ -143,3 +143,37 @@ Measured on the real GPU (`LFM3-1.7B-Q4_K_M.gguf`, 3-run medians, `PARITY CHECK:
 - **CUDA 12.8 `ptxas` `sm_61` codegen bug**: storing the result of `cvt.rn.f16.f32` into the packed `uint16_t` fields of `BlockQ8_1` (`#pragma pack(1)`) emitted two `st.global.u8` stores with the low byte zeroed (`0x2808 → 0x2800`). Fixed in `include/ult/quant/q8_1.cuh` by writing both halves through one aligned 32-bit store.
 - **8 GB Qwen4 budgeting deferred**: the `qwen4_moe/qwen4_fast_loader.py` / `qwen4_moe/expert_cache.py` VRAM auto-budgeting path (for 8 GB GPUs) is deferred to a follow-up PR (backed up on `feat/qwen4-8gb-vram-budget`).
 - **Qwen4 NVRTC `sm_80+` BF16 intrinsics deferred**: 6 Qwen4 NVRTC files still emit `sm_80+` `cvt.rn.bf16.f32` (`qwen4_cold_w2_kernels.py`, `qwen4_cold_w2_v3_kernels.py`, `qwen4_wave17_w2cold_2graph.py`, `qwen4_native_down_turbo.py`, `qwen4_chunked_prefill.py`, `qwen4_mtp_w2_kernels.py`) and will be ported to `sm_61` in that follow-up.
+
+
+### Register-tiled DP4A MMQ prefill on `sm_61` (2026-12-28)
+
+Replaced the naive `BM=16, BN=32` `sm_61` DP4A fallback with register-tiled `BM=32/64, BN=64, BK=64` MMQ kernels (`include/ult/quant/sm61_dp4a_mmq.cuh`, `TM=4×TN=4`, transposed padded SMEM, 2 MiB-L2 CTA swizzle) plus a `dp4a` Q×K path in the `sm_61` Q8_0 FlashAttention kernel and `prefill_chunk_cap_=1024` on `sm_61` when `>= 3 GiB` VRAM is free. Ampere `sm_86` kernels remain untouched.
+
+Measured on GTX 1080 8 GB (`sm_61`, CUDA 12.8, Arch Linux; GPU idle, 3-run medians):
+
+| Workload | Before | After |
+|---|---|---|
+| `LFM3-1.7B-Q4_K_M` `pp512` f16 | 694.00 tok/s | **2390.56 tok/s** (`12.32×` vs seq, `match=EXACT`, `cos=0.999748`) |
+| `LFM3-1.7B-Q4_K_M` `pp512` q8_0 | 694.00 tok/s | **2381.19 tok/s** (`12.28×` vs seq, `match=EXACT`, `cos=0.999767`) |
+| `LFM3-1.7B-Q4_K_M` `pp2048` f16 | 1925.40 tok/s | **2200.23 tok/s** (`11.47×` vs seq, `match=EXACT`, `cos=0.999873`) |
+| `voltron-1.4-mini-Q4_K_M-embQ6K` `pp512` f16 | 687.62 tok/s | **2318.63 tok/s** (`12.00×` vs seq, `match=EXACT`, `cos=0.999670`) |
+| `voltron-1.4-mini-Q4_K_M-embQ6K` `pp512` q8_0 | 687.62 tok/s | **2349.56 tok/s** (`12.15×` vs seq, `match=EXACT`, `cos=0.999736`) |
+| `voltron-1.4-mini-Q4_K_M-embQ6K` `pp2048` f16 | 1903.53 tok/s | **2169.61 tok/s** (`11.34×` vs seq, `match=EXACT`, `cos=0.999779`) |
+| `ult_serve` `pulse` Voltron (6 tasks, `max_tokens=1024`) | 242.9 tok/s | **245.7 tok/s**, 6/6 PASS, 0/6 loops |
+
+Decode parity preserved (`EXACT MATCH 128/128`): `LFM3-1.7B-Q4_K_M` **196.57** (f16) / **196.50** (q8_0) tok/s; `voltron-1.4-mini-Q4_K_M-embQ6K` **195.97** / **195.99** tok/s (measured at 1847–1885 MHz / ~71 °C; same-session baseline build measured 195.37 tok/s for both, i.e. no decode regression).
+
+Same-session `llama-bench` CUDA reference (commit `72a780e`, `-ngl 99 -fa on -p 512,2048 -n 128 -r 3`):
+
+| Model / KV | Engine | `pp512` | `pp2048` | `tg128` |
+|---|---|---:|---:|---:|
+| `LFM3-1.7B-Q4_K_M` f16 | `Ult` | **2390.56** | **2200.23** | **196.57** |
+| `LFM3-1.7B-Q4_K_M` f16 | `llama.cpp` CUDA | 2955.99 | 2844.56 | 132.65 |
+| `LFM3-1.7B-Q4_K_M` q8_0 | `Ult` | **2381.19** | — | **196.50** |
+| `LFM3-1.7B-Q4_K_M` q8_0 | `llama.cpp` CUDA | 2895.17 | 2831.57 | 129.40 |
+| `voltron-1.4-mini-Q4_K_M-embQ6K` f16 | `Ult` | **2318.63** | **2169.61** | **195.97** |
+| `voltron-1.4-mini-Q4_K_M-embQ6K` f16 | `llama.cpp` CUDA | 2936.96 | 2852.17 | 134.09 |
+| `voltron-1.4-mini-Q4_K_M-embQ6K` q8_0 | `Ult` | **2349.56** | — | **195.99** |
+| `voltron-1.4-mini-Q4_K_M-embQ6K` q8_0 | `llama.cpp` CUDA | 2877.87 | 2825.69 | 129.41 |
+
+Full `sm_61` + `sm_86` clean builds: `STACK:0, LOCAL:0` (`0` spills), CTest 4/4 PASS (including `sm61_dp4a_mmq_prefill_exact`).

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <string>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -3006,6 +3007,353 @@ ULT_TEST(sm61_ptx_shims_exact) {
 
     ULT_CHECK(ok);
     std::printf("    [sm61_ptx_shims_exact] BF16/NaN/RNE + redux + sigmoid + magics PASS\n");
+}
+
+ULT_TEST(sm61_dp4a_mmq_prefill_exact) {
+    std::mt19937 rng(20261228u);
+    std::uniform_real_distribution<float> dist_x(-1.0f, 1.0f);
+    std::uniform_real_distribution<float> dist_d(0.00005f, 0.0002f);
+    std::uniform_int_distribution<int> dist_u8(0, 255);
+    std::uniform_int_distribution<int> dist_i8(-32, 32);
+
+    auto make_q4k = [&](int rows, int K) {
+        const int NB = K / 256;
+        std::vector<BlockQ4_K> hw(static_cast<size_t>(rows) * static_cast<size_t>(NB));
+        for (auto& b : hw) {
+            b.d = ult::f32_to_f16(dist_d(rng));
+            b.dmin = ult::f32_to_f16(dist_d(rng) * 0.5f);
+            for (int i = 0; i < 12; ++i) b.scales[i] = static_cast<uint8_t>(dist_u8(rng));
+            for (int i = 0; i < 128; ++i) b.qs[i] = static_cast<uint8_t>(dist_u8(rng));
+        }
+        return hw;
+    };
+    auto make_q6k = [&](int rows, int K) {
+        const int NB = K / 256;
+        std::vector<BlockQ6_K> hw(static_cast<size_t>(rows) * static_cast<size_t>(NB));
+        for (auto& b : hw) {
+            b.d = ult::f32_to_f16(dist_d(rng));
+            for (int i = 0; i < 128; ++i) b.ql[i] = static_cast<uint8_t>(dist_u8(rng));
+            for (int i = 0; i < 64; ++i) b.qh[i] = static_cast<uint8_t>(dist_u8(rng));
+            for (int i = 0; i < 16; ++i) b.scales[i] = static_cast<int8_t>(dist_i8(rng));
+        }
+        return hw;
+    };
+    auto make_x_q8 = [&](int M, int K) {
+        std::vector<float> hx(static_cast<size_t>(M) * static_cast<size_t>(K));
+        for (auto& v : hx) v = dist_x(rng);
+        std::vector<BlockQ8_1> hx_q8;
+        cpu_quantize_q8_1(hx, hx_q8, M, K);
+        return hx_q8;
+    };
+    auto pick_rows = [](int M, int64_t work) {
+        std::vector<int> rows;
+        if (work <= 80000000LL) {
+            rows.resize(static_cast<size_t>(M));
+            for (int i = 0; i < M; ++i) rows[static_cast<size_t>(i)] = i;
+        } else {
+            const int cand[] = {0, 1, M / 3, (2 * M) / 3, M - 2, M - 1};
+            for (int r : cand) {
+                if (r < 0 || r >= M) continue;
+                bool dup = false;
+                for (int e : rows) if (e == r) dup = true;
+                if (!dup) rows.push_back(r);
+            }
+        }
+        return rows;
+    };
+    auto q4k_dot_d = [](const BlockQ4_K* wrow, const BlockQ8_1* xrow, int K) -> double {
+        double s = 0.0;
+        const int NB = K / 256;
+        for (int b = 0; b < NB; ++b) s += cpu_dot_q4_k(wrow[b], xrow + b * 8);
+        return s;
+    };
+    auto q6k_dot_d = [](const BlockQ6_K* wrow, const BlockQ8_1* xrow, int K) -> double {
+        double s = 0.0;
+        const int NB = K / 256;
+        for (int b = 0; b < NB; ++b) s += cpu_dot_q6_k(wrow[b], xrow + b * 8);
+        return s;
+    };
+    auto check_finite_bf16 = [](const std::vector<uint16_t>& h, const char* tag) {
+        for (uint16_t bits : h) {
+            const float v = ult::bf16_to_f32(bits);
+            if (!std::isfinite(v)) {
+                std::printf("    [FAIL %s] non-finite BF16 0x%04x\n", tag, static_cast<unsigned>(bits));
+                ULT_CHECK(false);
+            }
+        }
+    };
+    auto check_cos = [](const std::vector<float>& got, const std::vector<float>& ref, const char* tag) {
+        ULT_CHECK(!got.empty() && got.size() == ref.size());
+        for (float v : got) {
+            if (!std::isfinite(v)) {
+                std::printf("    [FAIL %s] non-finite GPU output\n", tag);
+                ULT_CHECK(false);
+            }
+        }
+        for (float v : ref) {
+            if (!std::isfinite(v)) {
+                std::printf("    [FAIL %s] non-finite CPU reference\n", tag);
+                ULT_CHECK(false);
+            }
+        }
+        const double cos_sim = ult::test::compute_cosine_f32(got.data(), ref.data(), got.size());
+        if (cos_sim < 0.9999) {
+            std::printf("    [FAIL %s] cos=%.7f (n=%zu)\n", tag, cos_sim, got.size());
+        }
+        ULT_CHECK(cos_sim >= 0.9999);
+    };
+
+    auto run_q4k_case = [&](int M, int N, int K, bool unaligned, const char* tag) {
+        const int NB = K / 256;
+        const int n_q8 = K / 32;
+        const auto hw = make_q4k(N, K);
+        const auto hx = make_x_q8(M, K);
+        BlockQ4_K* d_w = nullptr;
+        BlockQ8_1* d_x = nullptr;
+        BlockQ8_1* d_x_alloc = nullptr;
+        uint16_t* d_out = nullptr;
+        ULT_CHECK(cudaMalloc(&d_w, hw.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_out, static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(uint16_t)) == cudaSuccess);
+        if (unaligned) {
+            ULT_CHECK(cudaMalloc(&d_x_alloc, (hx.size() + 1) * sizeof(BlockQ8_1)) == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(d_x_alloc + 1, hx.data(), hx.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice) == cudaSuccess);
+            d_x = d_x_alloc + 1;
+        } else {
+            ULT_CHECK(cudaMalloc(&d_x, hx.size() * sizeof(BlockQ8_1)) == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice) == cudaSuccess);
+        }
+        ULT_CHECK(cudaMemcpy(d_w, hw.data(), hw.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k(d_x, d_w, d_out, M, N, K, nullptr));
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+        std::vector<uint16_t> h_out(static_cast<size_t>(M) * static_cast<size_t>(N));
+        ULT_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        check_finite_bf16(h_out, tag);
+        const auto rows = pick_rows(M, static_cast<int64_t>(M) * N * K);
+        std::vector<float> got, ref;
+        got.reserve(rows.size() * static_cast<size_t>(N));
+        ref.reserve(rows.size() * static_cast<size_t>(N));
+        for (int m : rows) {
+            const BlockQ8_1* xrow = hx.data() + static_cast<size_t>(m) * static_cast<size_t>(n_q8);
+            for (int n = 0; n < N; ++n) {
+                got.push_back(ult::bf16_to_f32(h_out[static_cast<size_t>(m) * N + n]));
+                ref.push_back(static_cast<float>(q4k_dot_d(&hw[static_cast<size_t>(n) * NB], xrow, K)));
+            }
+        }
+        check_cos(got, ref, tag);
+        cudaFree(d_w); cudaFree(d_out);
+        if (unaligned) cudaFree(d_x_alloc); else cudaFree(d_x);
+    };
+
+    auto run_q6k_case = [&](int M, int N, int K, const char* tag) {
+        const int NB = K / 256;
+        const int n_q8 = K / 32;
+        const auto hw = make_q6k(N, K);
+        const auto hx = make_x_q8(M, K);
+        const size_t stride = ult_quant_q6k_soa_row_stride(K);
+        ULT_CHECK(stride > 0 && (stride % 16u) == 0u);
+        std::vector<uint8_t> hsoa(stride * static_cast<size_t>(N));
+        ULT_CHECK_STATUS(ult_quant_repack_q6k_to_soa(hw.data(), hsoa.data(), N, K));
+        uint8_t* d_soa = nullptr;
+        BlockQ8_1* d_x = nullptr;
+        uint16_t* d_out = nullptr;
+        ULT_CHECK(cudaMalloc(&d_soa, hsoa.size()) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_x, hx.size() * sizeof(BlockQ8_1)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_out, static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(uint16_t)) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_soa, hsoa.data(), hsoa.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK_STATUS(ult_prefill_tc_q6k_soa(d_x, d_soa, d_out, M, N, K, nullptr));
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+        std::vector<uint16_t> h_out(static_cast<size_t>(M) * static_cast<size_t>(N));
+        ULT_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        check_finite_bf16(h_out, tag);
+        const auto rows = pick_rows(M, static_cast<int64_t>(M) * N * K);
+        std::vector<float> got, ref;
+        got.reserve(rows.size() * static_cast<size_t>(N));
+        ref.reserve(rows.size() * static_cast<size_t>(N));
+        for (int m : rows) {
+            const BlockQ8_1* xrow = hx.data() + static_cast<size_t>(m) * static_cast<size_t>(n_q8);
+            for (int n = 0; n < N; ++n) {
+                got.push_back(ult::bf16_to_f32(h_out[static_cast<size_t>(m) * N + n]));
+                ref.push_back(static_cast<float>(q6k_dot_d(&hw[static_cast<size_t>(n) * NB], xrow, K)));
+            }
+        }
+        check_cos(got, ref, tag);
+        cudaFree(d_soa); cudaFree(d_x); cudaFree(d_out);
+    };
+
+    auto run_swiglu_case = [&](int M, int I, int K, const char* tag) {
+        const int NB = K / 256;
+        const int n_q8 = K / 32;
+        const int n_i_blk = I / 32;
+        const auto hg = make_q4k(I, K);
+        const auto hu = make_q4k(I, K);
+        const auto hx = make_x_q8(M, K);
+        BlockQ4_K *dg = nullptr, *du = nullptr;
+        BlockQ8_1 *d_x = nullptr, *d_out = nullptr;
+        ULT_CHECK(cudaMalloc(&dg, hg.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&du, hu.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_x, hx.size() * sizeof(BlockQ8_1)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_out, static_cast<size_t>(M) * static_cast<size_t>(n_i_blk) * sizeof(BlockQ8_1)) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(dg, hg.data(), hg.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(du, hu.data(), hu.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k_swiglu_q8_1(d_x, dg, du, d_out, M, I, K, nullptr));
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+        std::vector<BlockQ8_1> h_out(static_cast<size_t>(M) * static_cast<size_t>(n_i_blk));
+        ULT_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+        /* ptxas guard: packed header d_f16 must keep its low byte (not zeroed). */
+        size_t nonzero_blocks = 0, nonzero_low = 0;
+        for (const auto& q : h_out) {
+            const float d = ult::f16_to_f32(q.d_f16);
+            const float s = ult::f16_to_f32(q.s_f16);
+            if (!std::isfinite(d) || !std::isfinite(s)) {
+                std::printf("    [FAIL %s] non-finite Q8_1 header d=%.6f s=%.6f\n", tag, d, s);
+                ULT_CHECK(false);
+            }
+            if (d != 0.0f) {
+                ++nonzero_blocks;
+                if ((q.d_f16 & 0xFFu) != 0u) ++nonzero_low;
+            }
+        }
+        ULT_CHECK(nonzero_blocks > 0);
+        ULT_CHECK(nonzero_low * 2 > nonzero_blocks);
+
+        const auto rows = pick_rows(M, static_cast<int64_t>(M) * I * K * 2);
+        std::vector<float> got, ref;
+        got.reserve(rows.size() * static_cast<size_t>(I));
+        ref.reserve(rows.size() * static_cast<size_t>(I));
+        for (int m : rows) {
+            const BlockQ8_1* xrow = hx.data() + static_cast<size_t>(m) * static_cast<size_t>(n_q8);
+            for (int blk = 0; blk < n_i_blk; ++blk) {
+                const BlockQ8_1& q = h_out[static_cast<size_t>(m) * n_i_blk + blk];
+                const float d = ult::f16_to_f32(q.d_f16);
+                for (int l = 0; l < 32; ++l) {
+                    const int i = blk * 32 + l;
+                    const double g = q4k_dot_d(&hg[static_cast<size_t>(i) * NB], xrow, K);
+                    const double u = q4k_dot_d(&hu[static_cast<size_t>(i) * NB], xrow, K);
+                    got.push_back(d * static_cast<float>(q.qs[l]));
+                    ref.push_back(static_cast<float>((g / (1.0 + std::exp(-g))) * u));
+                }
+            }
+        }
+        check_cos(got, ref, tag);
+        cudaFree(dg); cudaFree(du); cudaFree(d_x); cudaFree(d_out);
+    };
+
+    auto check_qkv_segment = [&](const std::vector<BlockQ4_K>& hw, const uint16_t* d_out,
+                                 int Nseg, int M, int K, const std::vector<BlockQ8_1>& hx,
+                                 const char* tag) {
+        const int NB = K / 256;
+        const int n_q8 = K / 32;
+        std::vector<uint16_t> h_out(static_cast<size_t>(M) * static_cast<size_t>(Nseg));
+        ULT_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        check_finite_bf16(h_out, tag);
+        const auto rows = pick_rows(M, static_cast<int64_t>(M) * Nseg * K);
+        std::vector<float> got, ref;
+        got.reserve(rows.size() * static_cast<size_t>(Nseg));
+        ref.reserve(rows.size() * static_cast<size_t>(Nseg));
+        for (int m : rows) {
+            const BlockQ8_1* xrow = hx.data() + static_cast<size_t>(m) * static_cast<size_t>(n_q8);
+            for (int n = 0; n < Nseg; ++n) {
+                got.push_back(ult::bf16_to_f32(h_out[static_cast<size_t>(m) * Nseg + n]));
+                ref.push_back(static_cast<float>(q4k_dot_d(&hw[static_cast<size_t>(n) * NB], xrow, K)));
+            }
+        }
+        check_cos(got, ref, tag);
+    };
+
+    auto run_qkv_case = [&](int M, int dq, int dkv, int dgate, int K,
+                            bool null_wv, bool null_wgate, const char* tag) {
+        const auto hwq = make_q4k(dq, K);
+        const auto hwk = make_q4k(dkv, K);
+        const auto hwv = null_wv ? std::vector<BlockQ4_K>() : make_q4k(dkv, K);
+        const auto hwg = null_wgate ? std::vector<BlockQ4_K>() : make_q4k(dgate, K);
+        const auto hx = make_x_q8(M, K);
+        BlockQ4_K *dwq = nullptr, *dwk = nullptr, *dwv = nullptr, *dwg = nullptr;
+        BlockQ8_1* d_x = nullptr;
+        uint16_t *oq = nullptr, *ok = nullptr, *ov = nullptr, *og = nullptr;
+        ULT_CHECK(cudaMalloc(&dwq, hwq.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&dwk, hwk.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_x, hx.size() * sizeof(BlockQ8_1)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&oq, static_cast<size_t>(M) * dq * sizeof(uint16_t)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&ok, static_cast<size_t>(M) * dkv * sizeof(uint16_t)) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(dwq, hwq.data(), hwq.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(dwk, hwk.data(), hwk.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice) == cudaSuccess);
+        if (!null_wv) {
+            ULT_CHECK(cudaMalloc(&dwv, hwv.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&ov, static_cast<size_t>(M) * dkv * sizeof(uint16_t)) == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(dwv, hwv.data(), hwv.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+        }
+        if (!null_wgate) {
+            ULT_CHECK(cudaMalloc(&dwg, hwg.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&og, static_cast<size_t>(M) * dgate * sizeof(uint16_t)) == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(dwg, hwg.data(), hwg.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+        }
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k_qkv_gate(
+            d_x, dwq, dwk, dwv, dwg, oq, ok, ov, og,
+            M, dq, dkv, null_wgate ? 0 : dgate, K, nullptr));
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+        std::string tq = std::string(tag) + ".q";
+        std::string tk = std::string(tag) + ".k";
+        check_qkv_segment(hwq, oq, dq, M, K, hx, tq.c_str());
+        check_qkv_segment(hwk, ok, dkv, M, K, hx, tk.c_str());
+        if (!null_wv) {
+            std::string tv = std::string(tag) + ".v";
+            check_qkv_segment(hwv, ov, dkv, M, K, hx, tv.c_str());
+        }
+        if (!null_wgate) {
+            std::string tg = std::string(tag) + ".gate";
+            check_qkv_segment(hwg, og, dgate, M, K, hx, tg.c_str());
+        }
+        cudaFree(dwq); cudaFree(dwk); cudaFree(d_x);
+        cudaFree(oq); cudaFree(ok);
+        if (dwv) cudaFree(dwv);
+        if (dwg) cudaFree(dwg);
+        if (ov) cudaFree(ov);
+        if (og) cudaFree(og);
+    };
+
+    /* 1. Q4_K prefill: aligned + odd M, K in {1024, 2048, 7680}, N in {1024, 2048, 7680}. */
+    run_q4k_case(17, 1024, 1024, false, "q4k_17x1024x1024");
+    run_q4k_case(17, 1024, 1024, true,  "q4k_17x1024x1024_unaligned");
+    run_q4k_case(17, 7680, 1024, false, "q4k_17x7680x1024");
+    run_q4k_case(32, 1024, 2048, false, "q4k_32x1024x2048");
+    run_q4k_case(64, 2048, 2048, false, "q4k_64x2048x2048");
+    run_q4k_case(128, 1024, 7680, false, "q4k_128x1024x7680");
+    run_q4k_case(512, 2048, 7680, false, "q4k_512x2048x7680");
+    run_q4k_case(517, 1024, 1024, false, "q4k_517x1024x1024");
+
+    /* 2. Q6_K_SoA prefill across aligned + odd M and all K values. */
+    run_q6k_case(17, 1024, 1024, "q6k_17x1024x1024");
+    run_q6k_case(32, 1024, 2048, "q6k_32x1024x2048");
+    run_q6k_case(64, 2048, 2048, "q6k_64x2048x2048");
+    run_q6k_case(128, 1024, 7680, "q6k_128x1024x7680");
+    run_q6k_case(517, 1024, 1024, "q6k_517x1024x1024");
+
+    /* 3. SwiGLU->Q8_1 prefill incl. I=7680 K=2048 LFM3 shape and odd M=517. */
+    run_swiglu_case(17, 7680, 2048, "swiglu_17x7680x2048");
+    run_swiglu_case(32, 1024, 1024, "swiglu_32x1024x1024");
+    run_swiglu_case(64, 2048, 1024, "swiglu_64x2048x1024");
+    run_swiglu_case(128, 1024, 7680, "swiglu_128x1024x7680");
+    run_swiglu_case(517, 1024, 1024, "swiglu_517x1024x1024");
+
+    /* 4. QKV+Gate prefill incl. LFM3 dims dim_q=2048 dim_kv=512 dim_gate=16. */
+    run_qkv_case(17, 2048, 512, 16, 1024, false, false, "qkvg_17_2048_512_16_k1024");
+    run_qkv_case(32, 2048, 512, 16, 2048, false, false, "qkvg_32_2048_512_16_k2048");
+    run_qkv_case(64, 1024, 512, 16, 1024, false, false, "qkvg_64_1024_512_16_k1024");
+    run_qkv_case(128, 1024, 512, 16, 2048, false, false, "qkvg_128_1024_512_16_k2048");
+    run_qkv_case(512, 1024, 512, 16, 1024, false, false, "qkvg_512_1024_512_16_k1024");
+    run_qkv_case(517, 2048, 512, 16, 1024, false, false, "qkvg_517_2048_512_16_k1024");
+    run_qkv_case(17, 1024, 512, 16, 1024, true, true, "qkvg_17_null_wv_wgate");
+    run_qkv_case(17, 1024, 512, 16, 1024, true, false, "qkvg_17_null_wv");
+
+    std::printf("    [sm61_dp4a_mmq_prefill_exact] Q4_K/Q6_K_SoA/SwiGLU/QKV+Gate ALL PASS\n");
 }
 
 #ifdef ULT_TEST_QUANT_MAIN
