@@ -1707,7 +1707,7 @@ bool LfmRunner::record_tree_verify_ops(int M) {
             const bool can_fuse_qkv = (H <= 2048 && lw.wq_t == GgmlType::Q4_K && lw.wk_t == GgmlType::Q4_K &&
                                        (lw.wv_t == GgmlType::Q4_K || lw.wv_t == GgmlType::Q6_K) &&
                                        (!lw.wgate || lw.wgate_t == GgmlType::Q4_K));
-            if (can_fuse_qkv && (M <= 8 || has_ampere_tc_)) {
+            if (can_fuse_qkv && (M <= 8 || has_ampere_tc_ || ((H & 255) == 0))) {
                 if (M > 8) {
                     ops::launch_fused_qkv_gate_gemv_m16(
                         static_cast<const BlockQ4_K*>(lw.wq),

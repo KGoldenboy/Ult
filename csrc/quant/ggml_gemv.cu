@@ -3586,9 +3586,9 @@ __global__ __launch_bounds__(kArgmaxThreads, (MaxM == 16) ? (SmallK ? 4 : 2) : (
         }
         __syncthreads();
         if (!s_is_last) return;
-        if (warp_id < num_tokens) {
-            const float*   pv_row = part_val + static_cast<size_t>(warp_id) * n_ctas;
-            const int32_t* pi_row = part_idx + static_cast<size_t>(warp_id) * n_ctas;
+        for (int t = warp_id; t < num_tokens; t += kArgmaxWarps) {
+            const float*   pv_row = part_val + static_cast<size_t>(t) * n_ctas;
+            const int32_t* pi_row = part_idx + static_cast<size_t>(t) * n_ctas;
             float   wv = -FLT_MAX;
             int32_t wi = 0;
             for (int p = lane; p < n_ctas; p += 32) {
@@ -3602,7 +3602,7 @@ __global__ __launch_bounds__(kArgmaxThreads, (MaxM == 16) ? (SmallK ? 4 : 2) : (
                 const int32_t oi = __shfl_down_sync(0xffffffffu, wi, off);
                 if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
             }
-            if (lane == 0) out_toks[warp_id] = (wi < 0) ? 0 : wi;
+            if (lane == 0) out_toks[t] = (wi < 0) ? 0 : wi;
         }
     }
 }
@@ -4702,6 +4702,229 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_soa_m8_ktiled_kernel
     }
 }
 
+/* Wave 13b: Single-Weight-Read M in [9..16] K-Tiled DP4A GEMV (K > 2048, sm_61).
+ *   - 256t (8 warps), 1 row/warp, SmemQ8Int4Swiz64[16] (40,960 B, 2 CTAs/SM).
+ *   - 1x weight read across all 16 tokens; per-token FMA order identical to m8 ktiled. */
+__global__ __launch_bounds__(256, 2) void gemv_q4k_m16_ktiled_kernel(
+    const BlockQ4_K* __restrict__ weights,
+    const BlockQ8_1* __restrict__ activations,
+    uint16_t* __restrict__        out_bf16,
+    int                           out_features,
+    int                           n_blocks,
+    int                           num_tokens
+) {
+    __shared__ SmemQ8Int4Swiz64 s_q8[16];
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int row     = static_cast<int>(blockIdx.x) * 8 + warp_id;
+    const int n_q8    = n_blocks << 3;
+    const int b_lane  = lane >> 2;
+    const int c       = lane & 3;
+    const int sh0     = (c & 1) * 16;
+    const bool valid_row = (row < out_features);
+    const BlockQ4_K* row_w = valid_row ? (weights + static_cast<int64_t>(row) * n_blocks) : nullptr;
+    float acc[16];
+#pragma unroll
+    for (int m = 0; m < 16; ++m) acc[m] = 0.f;
+    const int i0 = (b_lane << 3) + (2 * c + 0);
+    const int i1 = i0 + 1;
+
+    for (int tile_b = 0; tile_b < n_blocks; tile_b += 8) {
+        const int rem_b = ((n_blocks - tile_b) > 8) ? 8 : (n_blocks - tile_b);
+        ult::quant::stage_q8_batch_int4_swiz_tile_256<16>(
+            activations, s_q8, n_q8, tile_b << 3, rem_b << 3, num_tokens, tid);
+        __syncthreads();
+
+        const int b = tile_b + b_lane;
+        if (valid_row && b < n_blocks) {
+            const BlockQ4_K* blk = row_w + b;
+            float d = 0.f, dm = 0.f;
+            uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
+            ult::quant::q4k_load_header_u4(blk, d, dm, d03, m03, d47, m47);
+            const uint32_t dp = (c < 2) ? d03 : d47;
+            const uint32_t mp = (c < 2) ? m03 : m47;
+            const float sc0 = ult::quant::q4k_u8_to_f32_shift(dp, sh0);
+            const float sc1 = ult::quant::q4k_u8_to_f32_shift(dp, sh0 + 8);
+            const float mn0 = ult::quant::q4k_u8_to_f32_shift(mp, sh0);
+            const float mn1 = ult::quant::q4k_u8_to_f32_shift(mp, sh0 + 8);
+            const uint4 v0 = ult::quant::ldg_u4_exact(blk->qs + c * 32);
+            const uint4 v1 = ult::quant::ldg_u4_exact(blk->qs + c * 32 + 16);
+            const int32_t q0l_x = static_cast<int32_t>(v0.x & 0x0F0F0F0Fu);
+            const int32_t q0l_y = static_cast<int32_t>(v0.y & 0x0F0F0F0Fu);
+            const int32_t q0l_z = static_cast<int32_t>(v0.z & 0x0F0F0F0Fu);
+            const int32_t q0l_w = static_cast<int32_t>(v0.w & 0x0F0F0F0Fu);
+            const int32_t q1l_x = static_cast<int32_t>(v1.x & 0x0F0F0F0Fu);
+            const int32_t q1l_y = static_cast<int32_t>(v1.y & 0x0F0F0F0Fu);
+            const int32_t q1l_z = static_cast<int32_t>(v1.z & 0x0F0F0F0Fu);
+            const int32_t q1l_w = static_cast<int32_t>(v1.w & 0x0F0F0F0Fu);
+            const int32_t q0h_x = static_cast<int32_t>((v0.x >> 4) & 0x0F0F0F0Fu);
+            const int32_t q0h_y = static_cast<int32_t>((v0.y >> 4) & 0x0F0F0F0Fu);
+            const int32_t q0h_z = static_cast<int32_t>((v0.z >> 4) & 0x0F0F0F0Fu);
+            const int32_t q0h_w = static_cast<int32_t>((v0.w >> 4) & 0x0F0F0F0Fu);
+            const int32_t q1h_x = static_cast<int32_t>((v1.x >> 4) & 0x0F0F0F0Fu);
+            const int32_t q1h_y = static_cast<int32_t>((v1.y >> 4) & 0x0F0F0F0Fu);
+            const int32_t q1h_z = static_cast<int32_t>((v1.z >> 4) & 0x0F0F0F0Fu);
+            const int32_t q1h_w = static_cast<int32_t>((v1.w >> 4) & 0x0F0F0F0Fu);
+#pragma unroll
+            for (int m = 0; m < 16; ++m) {
+                if (m < num_tokens) {
+                    uint4 xa = s_q8[m].load_q4(i0, 0);
+                    int32_t dt0 = ult::quant::dp4a(q0l_x, static_cast<int32_t>(xa.x), 0);
+                    dt0 = ult::quant::dp4a(q0l_y, static_cast<int32_t>(xa.y), dt0);
+                    dt0 = ult::quant::dp4a(q0l_z, static_cast<int32_t>(xa.z), dt0);
+                    dt0 = ult::quant::dp4a(q0l_w, static_cast<int32_t>(xa.w), dt0);
+                    xa = s_q8[m].load_q4(i0, 1);
+                    dt0 = ult::quant::dp4a(q1l_x, static_cast<int32_t>(xa.x), dt0);
+                    dt0 = ult::quant::dp4a(q1l_y, static_cast<int32_t>(xa.y), dt0);
+                    dt0 = ult::quant::dp4a(q1l_z, static_cast<int32_t>(xa.z), dt0);
+                    dt0 = ult::quant::dp4a(q1l_w, static_cast<int32_t>(xa.w), dt0);
+                    uint4 xb = s_q8[m].load_q4(i1, 0);
+                    int32_t dt1 = ult::quant::dp4a(q0h_x, static_cast<int32_t>(xb.x), 0);
+                    dt1 = ult::quant::dp4a(q0h_y, static_cast<int32_t>(xb.y), dt1);
+                    dt1 = ult::quant::dp4a(q0h_z, static_cast<int32_t>(xb.z), dt1);
+                    dt1 = ult::quant::dp4a(q0h_w, static_cast<int32_t>(xb.w), dt1);
+                    xb = s_q8[m].load_q4(i1, 1);
+                    dt1 = ult::quant::dp4a(q1h_x, static_cast<int32_t>(xb.x), dt1);
+                    dt1 = ult::quant::dp4a(q1h_y, static_cast<int32_t>(xb.y), dt1);
+                    dt1 = ult::quant::dp4a(q1h_z, static_cast<int32_t>(xb.z), dt1);
+                    dt1 = ult::quant::dp4a(q1h_w, static_cast<int32_t>(xb.w), dt1);
+                    const float sum_d = fmaf(sc0 * s_q8[m].load_d(i0), ult::quant::q4k_i32_to_f32_magic(dt0),
+                                             sc1 * s_q8[m].load_d(i1) * ult::quant::q4k_i32_to_f32_magic(dt1));
+                    const float sum_m = fmaf(mn0, s_q8[m].load_s(i0), mn1 * s_q8[m].load_s(i1));
+                    acc[m] += fmaf(d, sum_d, -dm * sum_m);
+                }
+            }
+        }
+        if (tile_b + 8 < n_blocks) __syncthreads();
+    }
+
+    const int64_t n = static_cast<int64_t>(out_features);
+    const float r0 = ult::warp_reduce_sum_8_exact(
+        acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7], lane);
+    if (valid_row && (lane & 3) == 0) {
+        const int m0 = lane >> 2;
+        if (m0 < num_tokens) out_bf16[static_cast<int64_t>(m0) * n + row] = ult::f32_to_bf16(r0);
+    }
+    if (num_tokens > 8) {
+        const float r1 = ult::warp_reduce_sum_8_exact(
+            acc[8], acc[9], acc[10], acc[11], acc[12], acc[13], acc[14], acc[15], lane);
+        if (valid_row && (lane & 3) == 0) {
+            const int m1 = 8 + (lane >> 2);
+            if (m1 < num_tokens) out_bf16[static_cast<int64_t>(m1) * n + row] = ult::f32_to_bf16(r1);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 2) void gemv_q6k_soa_m16_ktiled_kernel(
+    const uint8_t*   __restrict__ weights_soa,
+    const BlockQ8_1* __restrict__ activations,
+    uint16_t*        __restrict__ out_bf16,
+    int                           out_features,
+    int                           n_blocks,
+    size_t                        row_stride,
+    int                           num_tokens
+) {
+    __shared__ SmemQ8Int4Swiz64 s_q8[16];
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int row     = static_cast<int>(blockIdx.x) * 8 + warp_id;
+    const int n_q8    = n_blocks << 3;
+    const int b_lane  = lane >> 2;
+    const int n_half  = (lane >> 1) & 1;
+    const int sub     = lane & 1;
+    const int bo      = sub * 16;
+    const bool valid_row = (row < out_features);
+    const uint8_t* rp = valid_row ? (weights_soa + static_cast<size_t>(row) * row_stride) : nullptr;
+    float acc[16];
+#pragma unroll
+    for (int m = 0; m < 16; ++m) acc[m] = 0.f;
+
+    for (int tile_b = 0; tile_b < n_blocks; tile_b += 8) {
+        const int rem_b = ((n_blocks - tile_b) > 8) ? 8 : (n_blocks - tile_b);
+        ult::quant::stage_q8_batch_int4_swiz_tile_256<16>(
+            activations, s_q8, n_q8, tile_b << 3, rem_b << 3, num_tokens, tid);
+        __syncthreads();
+
+        const int b = tile_b + b_lane;
+        if (valid_row && b < n_blocks) {
+            const uint4 ql0 = ult::quant::ldg_u4_exact(rp + b * 128 + n_half * 64 + bo);
+            const uint4 ql1 = ult::quant::ldg_u4_exact(rp + b * 128 + n_half * 64 + 32 + bo);
+            const uint4 qh  = ult::quant::ldg_u4_exact(rp + n_blocks * 128 + b * 64 + n_half * 32 + bo);
+            int32_t sc[4] = {0, 0, 0, 0};
+            ult::quant::q6k_soa_load_sc4_u2_shared(
+                reinterpret_cast<const int8_t*>(rp + n_blocks * 192), b, n_half, sub,
+                sc[0], sc[1], sc[2], sc[3]);
+            const float db = ult::f16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(rp + n_blocks * 208) + b));
+            const int32_t w0_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0.x, qh.x));
+            const int32_t w1_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1.x, qh.x));
+            const int32_t w2_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(ql0.x, qh.x));
+            const int32_t w3_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(ql1.x, qh.x));
+            const int32_t w0_1 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0.y, qh.y));
+            const int32_t w1_1 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1.y, qh.y));
+            const int32_t w2_1 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(ql0.y, qh.y));
+            const int32_t w3_1 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(ql1.y, qh.y));
+            const int32_t w0_2 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0.z, qh.z));
+            const int32_t w1_2 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1.z, qh.z));
+            const int32_t w2_2 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(ql0.z, qh.z));
+            const int32_t w3_2 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(ql1.z, qh.z));
+            const int32_t w0_3 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0.w, qh.w));
+            const int32_t w1_3 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1.w, qh.w));
+            const int32_t w2_3 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(ql0.w, qh.w));
+            const int32_t w3_3 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(ql1.w, qh.w));
+            const int qb = (b_lane << 3) + n_half * 4;
+#pragma unroll
+            for (int m = 0; m < 16; ++m) {
+                if (m < num_tokens) {
+                    uint4 x = s_q8[m].load_q4(qb + 0, sub);
+                    int32_t d = ult::quant::dp4a(w0_0, static_cast<int32_t>(x.x), 0);
+                    d = ult::quant::dp4a(w0_1, static_cast<int32_t>(x.y), d);
+                    d = ult::quant::dp4a(w0_2, static_cast<int32_t>(x.z), d);
+                    d = ult::quant::dp4a(w0_3, static_cast<int32_t>(x.w), d);
+                    float ss = s_q8[m].load_d(qb + 0) * static_cast<float>(sc[0] * d);
+                    x = s_q8[m].load_q4(qb + 1, sub);
+                    d = ult::quant::dp4a(w1_0, static_cast<int32_t>(x.x), 0);
+                    d = ult::quant::dp4a(w1_1, static_cast<int32_t>(x.y), d);
+                    d = ult::quant::dp4a(w1_2, static_cast<int32_t>(x.z), d);
+                    d = ult::quant::dp4a(w1_3, static_cast<int32_t>(x.w), d);
+                    ss = fmaf(s_q8[m].load_d(qb + 1), static_cast<float>(sc[1] * d), ss);
+                    x = s_q8[m].load_q4(qb + 2, sub);
+                    d = ult::quant::dp4a(w2_0, static_cast<int32_t>(x.x), 0);
+                    d = ult::quant::dp4a(w2_1, static_cast<int32_t>(x.y), d);
+                    d = ult::quant::dp4a(w2_2, static_cast<int32_t>(x.z), d);
+                    d = ult::quant::dp4a(w2_3, static_cast<int32_t>(x.w), d);
+                    ss = fmaf(s_q8[m].load_d(qb + 2), static_cast<float>(sc[2] * d), ss);
+                    x = s_q8[m].load_q4(qb + 3, sub);
+                    d = ult::quant::dp4a(w3_0, static_cast<int32_t>(x.x), 0);
+                    d = ult::quant::dp4a(w3_1, static_cast<int32_t>(x.y), d);
+                    d = ult::quant::dp4a(w3_2, static_cast<int32_t>(x.z), d);
+                    d = ult::quant::dp4a(w3_3, static_cast<int32_t>(x.w), d);
+                    ss = fmaf(s_q8[m].load_d(qb + 3), static_cast<float>(sc[3] * d), ss);
+                    acc[m] = fmaf(db, ss, acc[m]);
+                }
+            }
+        }
+        if (tile_b + 8 < n_blocks) __syncthreads();
+    }
+
+    const int64_t n = static_cast<int64_t>(out_features);
+    const float r0 = ult::warp_reduce_sum_8_exact(
+        acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7], lane);
+    if (valid_row && (lane & 3) == 0) {
+        const int m0 = lane >> 2;
+        if (m0 < num_tokens) out_bf16[static_cast<int64_t>(m0) * n + row] = ult::f32_to_bf16(r0);
+    }
+    if (num_tokens > 8) {
+        const float r1 = ult::warp_reduce_sum_8_exact(
+            acc[8], acc[9], acc[10], acc[11], acc[12], acc[13], acc[14], acc[15], lane);
+        if (valid_row && (lane & 3) == 0) {
+            const int m1 = 8 + (lane >> 2);
+            if (m1 < num_tokens) out_bf16[static_cast<int64_t>(m1) * n + row] = ult::f32_to_bf16(r1);
+        }
+    }
+}
+
 /* Wave 8: Persistent Single-Weight-Read M in [1..8] Q6_K_SoA GEMV (K <= 2048):
  *   - SmallK == true  (K <= 1024): SmemQ8Int4Swiz32[8] (10,240 B, 6 CTAs/SM default 64 KiB L1, LDS.64!)
  *   - SmallK == false (K <= 2048): SmemQ8Int4Swiz64[8] (20,480 B, 4 CTAs/SM w/ carveout, hoisted w0..w15!) */
@@ -5464,22 +5687,33 @@ ULT_API ult_status_t ult_quant_gemv_q4k_m16(
     if (num_tokens <= 8) {
         return ult_quant_gemv_q4k_m8(weights, activations, out_bf16, out_features, in_features, num_tokens, stream);
     }
-    if (!ult::can_use_ampere_tc()) {
-        /* sm_61: no IMMA -> two <=8-token DP4A launches (1x weight read each). */
-        const int n1 = 8;
-        const int n2 = num_tokens - n1;
-        const size_t act_stride = static_cast<size_t>(in_features >> 5);
-        ult_status_t st = ult_quant_gemv_q4k_m8(weights, activations, out_bf16, out_features, in_features, n1, stream);
-        if (st != ULT_OK || n2 <= 0) return st;
-        return ult_quant_gemv_q4k_m8(weights, activations + static_cast<size_t>(n1) * act_stride,
-                                     out_bf16 + static_cast<size_t>(n1) * static_cast<size_t>(out_features),
-                                     out_features, in_features, n2, stream);
-    }
     const int n_blocks = in_features >> 8;
     const int sms = gpu_sm_count_for_device();
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const int64_t grid_x8 = (static_cast<int64_t>(out_features) + 7) / 8;
     if (grid_x8 <= 0 || grid_x8 > 2147483647LL) return ULT_ERR_INVALID_ARG;
+    if (!ult::can_use_ampere_tc()) {
+        if (n_blocks <= 4) {
+            const int cap = sms * 4;
+            const int gx = (grid_x8 < cap) ? static_cast<int>(grid_x8) : cap;
+            gemv_q4k_m16_smem_kernel<true><<<static_cast<unsigned int>(gx), kGemvThreads, 0, cs>>>(
+                weights, activations, out_bf16, out_features, n_blocks, num_tokens);
+            return cuda_err_to_ult_status(cudaGetLastError());
+        }
+        if (n_blocks <= 8) {
+            const int cap = sms * 2;
+            const int gx = (grid_x8 < cap) ? static_cast<int>(grid_x8) : cap;
+            gemv_q4k_m16_smem_kernel<false><<<static_cast<unsigned int>(gx), 256u, 0, cs>>>(
+                weights, activations, out_bf16, out_features, n_blocks, num_tokens);
+            return cuda_err_to_ult_status(cudaGetLastError());
+        }
+        /* sm_61 K>2048: single-weight-read DP4A K-tiled M=16 kernel. */
+        const int64_t grid_x8k = (static_cast<int64_t>(out_features) + 7) / 8;
+        if (grid_x8k <= 0 || grid_x8k > 2147483647LL) return ULT_ERR_INVALID_ARG;
+        gemv_q4k_m16_ktiled_kernel<<<static_cast<unsigned int>(grid_x8k), 256u, 0, cs>>>(
+            weights, activations, out_bf16, out_features, n_blocks, num_tokens);
+        return cuda_err_to_ult_status(cudaGetLastError());
+    }
     if (n_blocks <= 4) {
         if (out_features > 1024) {
             const int cap = sms * 4;
@@ -5541,23 +5775,34 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_m16(
     if (num_tokens <= 8) {
         return ult_quant_gemv_q6k_soa_m8(weights_soa, activations, out_bf16, out_features, in_features, num_tokens, stream);
     }
-    if (!ult::can_use_ampere_tc()) {
-        /* sm_61: no IMMA -> two <=8-token DP4A launches (1x weight read each). */
-        const int n1 = 8;
-        const int n2 = num_tokens - n1;
-        const size_t act_stride = static_cast<size_t>(in_features >> 5);
-        ult_status_t st = ult_quant_gemv_q6k_soa_m8(weights_soa, activations, out_bf16, out_features, in_features, n1, stream);
-        if (st != ULT_OK || n2 <= 0) return st;
-        return ult_quant_gemv_q6k_soa_m8(weights_soa, activations + static_cast<size_t>(n1) * act_stride,
-                                         out_bf16 + static_cast<size_t>(n1) * static_cast<size_t>(out_features),
-                                         out_features, in_features, n2, stream);
-    }
     const int n_blocks = in_features >> 8;
     const size_t row_stride = ult_quant_q6k_soa_row_stride(in_features);
     const int sms = gpu_sm_count_for_device();
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const int64_t grid_x8 = (static_cast<int64_t>(out_features) + 7) / 8;
     if (grid_x8 <= 0 || grid_x8 > 2147483647LL) return ULT_ERR_INVALID_ARG;
+    if (!ult::can_use_ampere_tc()) {
+        if (n_blocks <= 4) {
+            const int cap = sms * 4;
+            const int gx = (grid_x8 < cap) ? static_cast<int>(grid_x8) : cap;
+            gemv_q6k_soa_m16_smem_kernel<true><<<static_cast<unsigned int>(gx), kGemvThreads, 0, cs>>>(
+                weights_soa, activations, out_bf16, out_features, n_blocks, row_stride, num_tokens);
+            return cuda_err_to_ult_status(cudaGetLastError());
+        }
+        if (n_blocks <= 8) {
+            const int cap = sms * 2;
+            const int gx = (grid_x8 < cap) ? static_cast<int>(grid_x8) : cap;
+            gemv_q6k_soa_m16_smem_kernel<false><<<static_cast<unsigned int>(gx), 256u, 0, cs>>>(
+                weights_soa, activations, out_bf16, out_features, n_blocks, row_stride, num_tokens);
+            return cuda_err_to_ult_status(cudaGetLastError());
+        }
+        /* sm_61 K>2048: single-weight-read DP4A K-tiled M=16 kernel. */
+        const int64_t grid_x8k = (static_cast<int64_t>(out_features) + 7) / 8;
+        if (grid_x8k <= 0 || grid_x8k > 2147483647LL) return ULT_ERR_INVALID_ARG;
+        gemv_q6k_soa_m16_ktiled_kernel<<<static_cast<unsigned int>(grid_x8k), 256u, 0, cs>>>(
+            weights_soa, activations, out_bf16, out_features, n_blocks, row_stride, num_tokens);
+        return cuda_err_to_ult_status(cudaGetLastError());
+    }
     if (n_blocks <= 4) {
         if (out_features >= 1024) {
             const int cap = sms * 3;
@@ -5624,19 +5869,20 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_argmax_batch(
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
     const int n_ctas = lm_head_batch_ctas_for_device();
     if (!ult::can_use_ampere_tc() && num_tokens > 8) {
-        /* sm_61: no IMMA -> two <=8-token DP4A argmax-batch launches. */
-        const int n1 = 8;
-        const int n2 = num_tokens - n1;
-        const size_t act_stride = static_cast<size_t>(n_blocks << 3);
-        const size_t part_off = static_cast<size_t>(n1) * static_cast<size_t>(n_ctas);
-        ult_status_t st = ult_quant_gemv_q6k_soa_argmax_batch(
-            weights_soa, activations, part_val, part_idx, out_toks,
-            vocab_size, in_features, n1, stream);
-        if (st != ULT_OK) return st;
-        return ult_quant_gemv_q6k_soa_argmax_batch(
-            weights_soa, activations + static_cast<size_t>(n1) * act_stride,
-            part_val + part_off, part_idx + part_off, out_toks + n1,
-            vocab_size, in_features, n2, stream);
+        /* sm_61: single-weight-read DP4A MaxM=16 argmax-batch stage1 + stage2. */
+        const int sms = gpu_sm_count_for_device();
+        if (n_blocks <= 4) {
+            const int n_ctas16 = (sms * 4 <= 128) ? (sms * 4) : 128;
+            gemv_q6k_soa_argmax_batch_stage1_kernel<true, 16><<<n_ctas16, kArgmaxThreads, 0, cuda_stream>>>(
+                weights_soa, activations, part_val, part_idx, vocab_size, n_blocks, row_stride, num_tokens, n_ctas16);
+            argmax_batch_stage2_kernel<<<num_tokens, 32, 0, cuda_stream>>>(part_val, part_idx, out_toks, n_ctas16);
+        } else {
+            const int n_ctas16 = (sms * 2 <= 128) ? (sms * 2) : 128;
+            gemv_q6k_soa_argmax_batch_stage1_kernel<false, 16><<<n_ctas16, kArgmaxThreads, 0, cuda_stream>>>(
+                weights_soa, activations, part_val, part_idx, vocab_size, n_blocks, row_stride, num_tokens, n_ctas16);
+            argmax_batch_stage2_kernel<<<num_tokens, 32, 0, cuda_stream>>>(part_val, part_idx, out_toks, n_ctas16);
+        }
+        return cuda_err_to_ult_status(cudaGetLastError());
     }
     if (n_blocks <= 4) {
         if (num_tokens <= 4) {
@@ -5713,19 +5959,19 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_argmax_batch_fused(
     const int sms = gpu_sm_count_for_device();
     const int n_ctas = lm_head_batch_ctas_for_device();
     if (!ult::can_use_ampere_tc() && num_tokens > 8) {
-        /* sm_61: no IMMA -> two <=8-token fused DP4A launches sharing d_lm_done (self-reset). */
-        const int n1 = 8;
-        const int n2 = num_tokens - n1;
-        const size_t act_stride = static_cast<size_t>(n_blocks << 3);
-        const size_t part_off = static_cast<size_t>(n1) * static_cast<size_t>(n_ctas);
-        ult_status_t st = ult_quant_gemv_q6k_soa_argmax_batch_fused(
-            weights_soa, activations, part_val, part_idx, out_toks,
-            vocab_size, in_features, n1, d_lm_done, stream);
-        if (st != ULT_OK) return st;
-        return ult_quant_gemv_q6k_soa_argmax_batch_fused(
-            weights_soa, activations + static_cast<size_t>(n1) * act_stride,
-            part_val + part_off, part_idx + part_off, out_toks + n1,
-            vocab_size, in_features, n2, d_lm_done, stream);
+        /* sm_61: single-weight-read DP4A MaxM=16 fused argmax-batch (self-reset d_lm_done). */
+        if (n_blocks <= 4) {
+            const int n_ctas16 = (sms * 4 <= 128) ? (sms * 4) : 128;
+            gemv_q6k_soa_argmax_batch_stage1_kernel<true, 16, true><<<n_ctas16, kArgmaxThreads, 0, cuda_stream>>>(
+                weights_soa, activations, part_val, part_idx, vocab_size, n_blocks, row_stride, num_tokens, n_ctas16,
+                d_lm_done, out_toks);
+        } else {
+            const int n_ctas16 = (sms * 2 <= 128) ? (sms * 2) : 128;
+            gemv_q6k_soa_argmax_batch_stage1_kernel<false, 16, true><<<n_ctas16, kArgmaxThreads, 0, cuda_stream>>>(
+                weights_soa, activations, part_val, part_idx, vocab_size, n_blocks, row_stride, num_tokens, n_ctas16,
+                d_lm_done, out_toks);
+        }
+        return cuda_err_to_ult_status(cudaGetLastError());
     }
     if (n_blocks <= 4) {
         if (num_tokens <= 4) {
