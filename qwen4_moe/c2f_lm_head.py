@@ -9,7 +9,7 @@ VRAM Stage-1 factor + exact Stage-2 GGUF rescorer:
   - Fused `sm_86` NVRTC 12.4 Stage-1 + Stage-2 CUDA kernels (100% `CUDAGraph`-safe)
 
 CLI:
-  C:\\Python313\\python.exe -u E:\\polynomial-for-AI\\qwen4_moe\\c2f_lm_head.py --build --test
+  C:\\Python313\\python.exe -u c2f_lm_head.py --build --test
 """
 
 from __future__ import annotations
@@ -26,8 +26,8 @@ from typing import Dict, Optional, Tuple, Union
 import numpy as np
 import torch
 
-_INFERENCE_DIR = r"E:\polynomial-for-AI\inference"
-_QWEN4_DIR = r"E:\polynomial-for-AI\qwen4_moe"
+_INFERENCE_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "inference"))
+_QWEN4_DIR = os.path.dirname(os.path.abspath(__file__))
 for _p in (_INFERENCE_DIR, _QWEN4_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
@@ -45,9 +45,9 @@ from ggml_gemv_kernels import (  # noqa: E402
 DEFAULT_SHARD1_PATH = (
     r"E:\models\Qwen4-35B-A3B-UD-IQ2_S\UD-IQ2_S\Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf"
 )
-DEFAULT_INSPECTION_JSON = r"E:\polynomial-for-AI\qwen4_moe\gguf_inspection.json"
+DEFAULT_INSPECTION_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gguf_inspection.json")
 DEFAULT_C2F_PATH = r"E:\models\Qwen4-35B-A3B-UD-IQ2_S\c2f_lm_head_r64.pt"
-QWEN4_PTX_CACHE_DIR = r"E:\polynomial-for-AI\qwen4_moe\.ptx_cache"
+QWEN4_PTX_CACHE_DIR = os.environ.get("ULT_PTX_CACHE_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ptx_cache")
 
 _C2F_CUDA_SRC = r"""
 // ============================================================================

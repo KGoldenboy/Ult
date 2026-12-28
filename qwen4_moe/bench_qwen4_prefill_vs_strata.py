@@ -2,7 +2,7 @@
 
 Targets Qwen4-35B-A3B-UD-IQ2_S on NVIDIA RTX 3060 12 GB (sm_86) + 16 GB RAM.
 Always acquires `E:\\tmp\\gpu_bench.lock` via `gpu_lock("prefill-titan")`.
-Saves full verified JSON results to `E:\\polynomial-for-AI\\qwen4_moe\\qwen4_chunked_prefill_results.json`.
+Saves full verified JSON results to `qwen4_chunked_prefill_results.json`.
 """
 
 from __future__ import annotations
@@ -15,9 +15,10 @@ import sys
 import time
 from typing import Any, Dict, List
 
-os.environ.setdefault("TMP", r"E:\tmp")
-os.environ.setdefault("TEMP", r"E:\tmp")
-os.environ.setdefault("HF_HOME", r"E:\hf_cache")
+if os.name == "nt":
+    os.environ.setdefault("TMP", r"E:\tmp")
+    os.environ.setdefault("TEMP", r"E:\tmp")
+    os.environ.setdefault("HF_HOME", r"E:\hf_cache")
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:

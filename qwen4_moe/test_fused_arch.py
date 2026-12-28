@@ -1,6 +1,6 @@
 r"""
 Verification & Latency Benchmark Suite for Phase 1B Fused Architectural Megakernels
-(`E:\polynomial-for-AI\qwen4_moe\fused_arch_kernels.py`).
+(`fused_arch_kernels.py`).
 
 Tests:
   1. gdn_decode_step_bf16_fused vs FP32 gdn_decode_step (4 decode steps, cos >= 0.999)

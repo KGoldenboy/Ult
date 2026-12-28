@@ -25,7 +25,7 @@ os.environ.setdefault("HF_HUB_CACHE", r"E:\hf_cache\hub")
 _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
-sys.path.insert(0, r"E:\polynomial-for-AI\qwen4_moe")
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent.parent / "qwen4_moe"))
 
 from gpu_lock import gpu_lock
 
@@ -36,7 +36,7 @@ from engine import PolyInferEngine
 
 
 MODEL_PATH = r"E:\models\LFM3-1.7B"
-OUT_JSON = Path(r"E:\polynomial-for-AI\inference\lfm3_128k_results.json")
+OUT_JSON = Path(__file__).resolve().parent / "lfm3_128k_results.json"
 
 PROMPT_TEXT = (
     "Explain in clear technical detail how paged KV caching and grouped-query attention "

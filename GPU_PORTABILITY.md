@@ -118,3 +118,25 @@ Every single hardware-specific constant in `ult` is localized to these **4 place
 - **L2 = 2 MiB**: streaming cache hints and L2 pinning cap at `2 MiB` (vs `3 MiB` on RTX 3060); keep `kPrefillChunk` small (`512–1024`) to stay VRAM-safe on 8 GB.
 - **20 SMs**: grid/split counts scale from runtime `caps.num_sms` (e.g. attention splits and GEMV CTA counts) instead of hardcoded 28-SM multiples.
 - **FP32 vs FP16x2**: GP104 has a 1:64 FP16x2 throughput ratio, so `sm_61` paths unpack and accumulate in **FP32** (`!ULT_HAS_FAST_FP16_MATH`) rather than using `__hsub2`/`__hmul2`; expect lower throughput than Ampere but identical DP4A/FP32 numerics.
+
+### Verified results on GTX 1080 8 GB (`sm_61`, 130 W, CUDA 12.8, Arch Linux)
+
+Measured on the real GPU (`LFM3-1.7B-Q4_K_M.gguf`, 3-run medians, `PARITY CHECK: EXACT MATCH`):
+
+| Workload | Verified result |
+|---|---|
+| `LFM3-1.7B-Q4_K_M` decode B=1, `f16` KV (CUDA Graph) | **196.24 tok/s** median, `EXACT 128/128` |
+| `LFM3-1.7B-Q4_K_M` decode B=1, `q8_0` KV (DP4A) | **196.34 tok/s** median, `EXACT 128/128` |
+| `ult_serve` POSIX SSE + `Ult-Pulse` decode | **230.0 tok/s** |
+| `ult_serve` prefix cache (1,208-token prompt) | **1,024 tokens reused**, TTFT **1,806 → 283 ms (6.4×)** |
+| `ult_run --bench-prefill --ctx-fill 512` (DP4A) | **694.00 tok/s** (`3.58×` vs sequential), `cos=0.999816`, `match=EXACT` |
+| `ult_bench` `ult_quant_gemv_q4k` 4096×4096 | **228.04 GB/s** (83.5 % of 273.07 GB/s STREAM) |
+| `ult_bench` `ult_w4a16_lop3_gate_up_swiglu` 8192×2048 | **242.06 GB/s** (88.6 % STREAM) |
+| `ult_bare_bench` raw CUBIN `Q4_K GEMV` (zero cudart) | **209.45 GB/s** (76.4 % STREAM), `cos=0.9999988` |
+| Register spills (`sm_61` + `sm_86` full builds) | **`STACK:0, LOCAL:0`** on both architectures |
+| CPU AVX2+FMA `Q4_K` 2048×2048 (4 threads) | **6.85 GB/s** (`3.18×` vs scalar) |
+
+**Pascal/Linux porting notes:**
+- **Use CUDA 12.x for `sm_61`**: CUDA 13.x removed Pascal (`sm_61`) from NVRTC/`ptxas`. Build with `CUDACXX=/path/to/cuda-12.8/bin/nvcc ULT_CUDA_ARCH=61 ./scripts/build_aot.sh`.
+- **Python NVRTC library selection**: if the system default `libnvrtc.so` is 13.x (which rejects `compute_61`), set `ULT_NVRTC_LIB=/path/to/cuda-12.x/lib64/libnvrtc.so.12` or `CUDA_HOME=/path/to/cuda-12.x`; `inference/cuda_runtime.py` prefers them over system paths.
+- **CUDA 12.8 `ptxas` `sm_61` codegen bug**: storing the result of `cvt.rn.f16.f32` into the packed `uint16_t` fields of `BlockQ8_1` (`#pragma pack(1)`) emitted two `st.global.u8` stores with the low byte zeroed (`0x2808 → 0x2800`). Fixed in `include/ult/quant/q8_1.cuh` by writing both halves through one aligned 32-bit store.

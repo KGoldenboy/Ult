@@ -35,9 +35,10 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-os.environ.setdefault("TMP", r"E:\tmp")
-os.environ.setdefault("TEMP", r"E:\tmp")
-os.environ.setdefault("HF_HOME", r"E:\hf_cache")
+if os.name == "nt":
+    os.environ.setdefault("TMP", r"E:\tmp")
+    os.environ.setdefault("TEMP", r"E:\tmp")
+    os.environ.setdefault("HF_HOME", r"E:\hf_cache")
 
 import torch
 import torch.nn.functional as F

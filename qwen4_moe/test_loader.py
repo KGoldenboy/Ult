@@ -1,4 +1,4 @@
-"""Smoke test & numerical verification for E:\\polynomial-for-AI\\qwen4_moe\\gguf_loader.py.
+"""Smoke test & numerical verification for gguf_loader.py.
 
 Tests:
   1. Zero-copy mmap load of Qwen4-35B-A3B-UD-IQ2_S Shard 1 with Hybrid VRAM + Pinned-RAM experts.
@@ -26,7 +26,8 @@ import torch.nn.functional as F
 import gguf.quants as gq
 from gguf import GGMLQuantizationType as QType
 
-os.environ.setdefault("HF_HOME", r"E:\hf_cache")
+if os.name == "nt":
+    os.environ.setdefault("HF_HOME", r"E:\hf_cache")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from gguf_loader import (

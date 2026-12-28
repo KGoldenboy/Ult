@@ -28,9 +28,10 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-os.environ.setdefault("TMP", r"E:\tmp")
-os.environ.setdefault("TEMP", r"E:\tmp")
-os.environ.setdefault("HF_HOME", r"E:\hf_cache")
+if os.name == "nt":
+    os.environ.setdefault("TMP", r"E:\tmp")
+    os.environ.setdefault("TEMP", r"E:\tmp")
+    os.environ.setdefault("HF_HOME", r"E:\hf_cache")
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:

@@ -22,14 +22,15 @@ import os
 import sys
 from typing import Optional, Union
 
-os.environ.setdefault("TMP", r"E:\tmp")
-os.environ.setdefault("TEMP", r"E:\tmp")
-os.environ.setdefault("HF_HOME", r"E:\hf_cache")
+if os.name == "nt":
+    os.environ.setdefault("TMP", r"E:\tmp")
+    os.environ.setdefault("TEMP", r"E:\tmp")
+    os.environ.setdefault("HF_HOME", r"E:\hf_cache")
 
 import torch
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
-_INF_DIR = r"E:\polynomial-for-AI\inference"
+_INF_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "inference"))
 if _INF_DIR not in sys.path:
     sys.path.insert(0, _INF_DIR)
 if _THIS_DIR not in sys.path:
@@ -46,7 +47,7 @@ from ggml_gemv_kernels import (  # noqa: E402
     row_bytes_for_type,
 )
 
-PTX_CACHE_DIR_QWEN4 = r"E:\polynomial-for-AI\qwen4_moe\.ptx_cache"
+PTX_CACHE_DIR_QWEN4 = os.environ.get("ULT_PTX_CACHE_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ptx_cache")
 
 _CUDA_SOURCE = r"""
 struct __align__(4) BlockQ8_1 {

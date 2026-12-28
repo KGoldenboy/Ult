@@ -13,7 +13,7 @@ Measures REAL generation quality (NEVER calling logit cosine similarity "accurac
   6. Real end-to-end long-context prefill + Needle-in-a-Haystack retrieval at 4,096 and 16,384
      real prefilled tokens using the winning non-degenerating high-fidelity operating point.
 
-Wraps ALL GPU work in E:\\polynomial-for-AI\\qwen4_moe\\gpu_lock.py (`gpu_lock("fix-lfm3")`).
+Wraps ALL GPU work in gpu_lock.py (`gpu_lock("fix-lfm3")`).
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ os.environ.setdefault("TEMP", r"E:\tmp")
 _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
-sys.path.insert(0, r"E:\polynomial-for-AI\qwen4_moe")
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent.parent / "qwen4_moe"))
 
 from gpu_lock import gpu_lock
 

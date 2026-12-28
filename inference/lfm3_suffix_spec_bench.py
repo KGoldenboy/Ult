@@ -33,7 +33,7 @@ os.environ.setdefault("TEMP", r"E:\tmp")
 _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
-sys.path.insert(0, r"E:\polynomial-for-AI\qwen4_moe")
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent.parent / "qwen4_moe"))
 
 from gpu_lock import gpu_lock
 

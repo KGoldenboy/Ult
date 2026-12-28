@@ -1,4 +1,4 @@
-"""Verification & benchmark suite for E:\\polynomial-for-AI\\inference\\quant_factor.py."""
+"""Verification & benchmark suite for quant_factor.py."""
 
 from __future__ import annotations
 

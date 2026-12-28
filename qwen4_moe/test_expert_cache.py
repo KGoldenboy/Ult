@@ -1,4 +1,4 @@
-"""Unit tests & PCIe vs DMA-staged microbenchmarks for E:\\polynomial-for-AI\\qwen4_moe\\expert_cache.py."""
+"""Unit tests & PCIe vs DMA-staged microbenchmarks for expert_cache.py."""
 
 from __future__ import annotations
 

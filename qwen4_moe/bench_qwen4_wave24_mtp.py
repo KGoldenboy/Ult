@@ -3,7 +3,7 @@ Verification + Zero-VRAM Suffix-Trie Hybrid Drafter on `E:\\strata_bench\\prompt
 and `512 -> 128K` (`131,072`) Context!
 
 ALWAYS serializes GPU access via `from gpu_lock import gpu_lock; with gpu_lock("mtp-spec-god"):`.
-Saves full empirical JSON to `E:\\polynomial-for-AI\\qwen4_moe\\qwen4_wave24_mtp_results.json`.
+Saves full empirical JSON to `qwen4_wave24_mtp_results.json`.
 """
 
 from __future__ import annotations
@@ -16,9 +16,10 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-os.environ.setdefault("TMP", r"E:\tmp")
-os.environ.setdefault("TEMP", r"E:\tmp")
-os.environ.setdefault("HF_HOME", r"E:\hf_cache")
+if os.name == "nt":
+    os.environ.setdefault("TMP", r"E:\tmp")
+    os.environ.setdefault("TEMP", r"E:\tmp")
+    os.environ.setdefault("HF_HOME", r"E:\hf_cache")
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:

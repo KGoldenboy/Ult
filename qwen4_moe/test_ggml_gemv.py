@@ -1,5 +1,5 @@
 """Verification, Top-8 MoE (VRAM + Pinned-RAM ptr_table), CUDAGraph, and GB/s benchmarks
-for E:\\polynomial-for-AI\\qwen4_moe\\ggml_gemv_kernels.py against gguf.quants.dequantize.
+for ggml_gemv_kernels.py against gguf.quants.dequantize.
 """
 
 from __future__ import annotations
