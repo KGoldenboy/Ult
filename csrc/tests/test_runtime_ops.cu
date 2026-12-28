@@ -6807,6 +6807,84 @@ void run_wave50_exact_tests(int& pass, int& fail) {
  * sm_61 parity: DP4A prefill (Q4_K / Q6_K_SoA / SwiGLU), Q8_0 DP4A Split-SoA
  * KV + SWA ring, and SIMT FP32 FlashAttention prefill vs FP32 CPU reference.
  * ========================================================================= */
+static bool run_sm61_argmax_batch_m16_case(int vocab, int K, int num_tok) {
+    const int nb = K >> 8;
+    const int nq8 = K >> 5;
+    const size_t stride = ult_quant_q6k_soa_row_stride(K);
+    std::mt19937 rng(static_cast<uint32_t>(61100 + vocab + K * 7 + num_tok * 13));
+    std::vector<uint8_t> hw;
+    fill_rand_q6k_soa(hw, vocab, nb, stride, rng);
+    std::vector<float> hx(static_cast<size_t>(num_tok) * K);
+    std::uniform_real_distribution<float> fd(-0.5f, 0.5f);
+    for (float& v : hx) v = fd(rng);
+    std::vector<BlockQ8_1> hxq;
+    cpu_quantize_q8_1_local(hx, hxq);
+
+    const int n_ctas = std::max(128, ult_quant_lm_head_ctas());
+    uint8_t* dw = nullptr; BlockQ8_1* dxq = nullptr;
+    float* d_pv = nullptr; int32_t *d_pi = nullptr, *d_tok_ab = nullptr, *d_tok_f = nullptr;
+    uint16_t* d_log = nullptr; uint32_t* d_done = nullptr;
+    cudaMalloc(&dw, hw.size());
+    cudaMalloc(&dxq, hxq.size() * sizeof(BlockQ8_1));
+    cudaMalloc(&d_pv, static_cast<size_t>(num_tok) * n_ctas * sizeof(float));
+    cudaMalloc(&d_pi, static_cast<size_t>(num_tok) * n_ctas * sizeof(int32_t));
+    cudaMalloc(&d_tok_ab, static_cast<size_t>(num_tok) * sizeof(int32_t));
+    cudaMalloc(&d_tok_f, static_cast<size_t>(num_tok) * sizeof(int32_t));
+    cudaMalloc(&d_log, static_cast<size_t>(num_tok) * vocab * sizeof(uint16_t));
+    cudaMalloc(&d_done, sizeof(uint32_t));
+    cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dxq, hxq.data(), hxq.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+    cudaMemset(d_done, 0, sizeof(uint32_t));
+
+    ult_status_t st = ult_quant_gemv_q6k_soa_argmax_batch(
+        dw, dxq, d_pv, d_pi, d_tok_ab, vocab, K, num_tok, nullptr);
+    for (int m = 0; m < num_tok && st == ULT_OK; ++m) {
+        st = ult_quant_gemv_q6k_soa(dw, dxq + static_cast<size_t>(m) * nq8,
+                                    d_log + static_cast<size_t>(m) * vocab, vocab, K, nullptr);
+    }
+    const cudaError_t err1 = cudaDeviceSynchronize();
+    std::vector<int32_t> h_ab(num_tok);
+    std::vector<uint16_t> h_log(static_cast<size_t>(num_tok) * vocab);
+    cudaMemcpy(h_ab.data(), d_tok_ab, h_ab.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_log.data(), d_log, h_log.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+
+    int diff = 0;
+    for (int m = 0; m < num_tok; ++m) {
+        float bv = -FLT_MAX;
+        int32_t bi = 0;
+        for (int r = 0; r < vocab; ++r) {
+            const float rf = ult::bf16_to_f32(h_log[static_cast<size_t>(m) * vocab + r]);
+            const float v = std::isnan(rf) ? -FLT_MAX : rf;
+            if (v > bv || (v == bv && r < bi)) { bv = v; bi = r; }
+        }
+        if (h_ab[m] != bi) ++diff;
+    }
+
+    /* Fused single launch + 20-launch self-reset of d_lm_done. */
+    for (int r = 0; r < 21 && st == ULT_OK; ++r) {
+        st = ult_quant_gemv_q6k_soa_argmax_batch_fused(
+            dw, dxq, d_pv, d_pi, d_tok_f, vocab, K, num_tok, d_done, nullptr);
+    }
+    const cudaError_t err2 = cudaDeviceSynchronize();
+    std::vector<int32_t> h_f(num_tok);
+    uint32_t h_done = 999u;
+    cudaMemcpy(h_f.data(), d_tok_f, h_f.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&h_done, d_done, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+    int diff_f = 0;
+    for (int m = 0; m < num_tok; ++m) if (h_f[m] != h_ab[m]) ++diff_f;
+
+    cudaFree(dw); cudaFree(dxq); cudaFree(d_pv); cudaFree(d_pi);
+    cudaFree(d_tok_ab); cudaFree(d_tok_f); cudaFree(d_log); cudaFree(d_done);
+    if (st != ULT_OK || err1 != cudaSuccess || err2 != cudaSuccess ||
+        diff != 0 || diff_f != 0 || h_done != 0u) {
+        std::fprintf(stderr, "  FAIL sm61 argmax_m16 K=%d M=%d diff=%d/%d fused_diff=%d done=%u err=%d/%d st=%d\n",
+                     K, num_tok, diff, num_tok, diff_f, h_done,
+                     static_cast<int>(err1), static_cast<int>(err2), static_cast<int>(st));
+        return false;
+    }
+    return true;
+}
+
 void run_sm61_dp4a_prefill_and_q8kv_exact_tests(int& pass, int& fail) {
     bool ok = true;
     std::mt19937 rng(61001u);
@@ -7346,6 +7424,14 @@ void run_sm61_dp4a_prefill_and_q8kv_exact_tests(int& pass, int& fail) {
         if (!fa_ok) {
             std::fprintf(stderr, "  FAIL sm61 simt_flash_prefill\n");
             ok = false;
+        }
+    }
+
+    /* 6. M=9..16 argmax batch + fused 20-launch self-reset vs B=1 argmax */
+    for (int K : {1024, 2048}) {
+        const int vocab = (K <= 1024) ? 4099 : 8197;
+        for (int M : {9, 13, 16}) {
+            if (!run_sm61_argmax_batch_m16_case(vocab, K, M)) ok = false;
         }
     }
 
