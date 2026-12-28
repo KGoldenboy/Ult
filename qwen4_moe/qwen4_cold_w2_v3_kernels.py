@@ -78,9 +78,19 @@ __device__ __forceinline__ float w2v3_f16_to_f32(unsigned short h) {
 }
 
 __device__ __forceinline__ unsigned short w2v3_f32_to_bf16(float f) {
+#if __CUDA_ARCH__ >= 800
     unsigned short out;
     asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(out) : "f"(f));
     return out;
+#else
+    unsigned int u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return (unsigned short)((u >> 16) | 0x0040u);
+    }
+    unsigned int lsb = (u >> 16) & 1u;
+    unsigned int rounding_bias = 0x7FFFu + lsb;
+    return (unsigned short)((u + rounding_bias) >> 16);
+#endif
 }
 
 __device__ __forceinline__ unsigned short w2v3_f32_to_f16(float f) {

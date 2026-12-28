@@ -304,9 +304,19 @@ __device__ __forceinline__ float w24_bf16_to_f32(unsigned short h) {
 }
 
 __device__ __forceinline__ unsigned short w24_f32_to_bf16(float f) {
+#if __CUDA_ARCH__ >= 800
     unsigned short out;
     asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(out) : "f"(f));
     return out;
+#else
+    unsigned int u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return (unsigned short)((u >> 16) | 0x0040u);
+    }
+    unsigned int lsb = (u >> 16) & 1u;
+    unsigned int rounding_bias = 0x7FFFu + lsb;
+    return (unsigned short)((u + rounding_bias) >> 16);
+#endif
 }
 
 __device__ __forceinline__ unsigned short w24_f32_to_f16(float f) {
@@ -480,6 +490,22 @@ __device__ __forceinline__ void w24_st_out(void* out_ptr, long long idx, float v
 //    Grid: (1,), Block: (32,), < 0.5 us!
 //    Preserves EXACT original slot k in 0..7 -> ZERO merge kernel needed!
 // ============================================================================
+__device__ __forceinline__ unsigned int w24_match_any_sync_b32(int key) {
+#if __CUDA_ARCH__ >= 700
+    unsigned int eq;
+    asm("match.any.sync.b32 %0, %1, %2;" : "=r"(eq) : "r"(key), "r"(0xffffffffu));
+    return eq;
+#else
+    unsigned int eq = 0;
+    #pragma unroll
+    for (int lane = 0; lane < 32; ++lane) {
+        int other = __shfl_sync(0xffffffffu, key, lane);
+        if (other == key) eq |= (1u << lane);
+    }
+    return eq;
+#endif
+}
+
 extern "C" __global__ void moe_split_coalesce_m4_nat_w2_kernel(
     const int* __restrict__ topk_ids_m4,         // [M, 8] int32
     const int* __restrict__ d_k_active_m4,       // [M] int32 (nullable -> 8)
@@ -515,8 +541,7 @@ extern "C" __global__ void moe_split_coalesce_m4_nat_w2_kernel(
 
     // A. Deduplicate Native active slots
     int nat_key = nat_flag ? eid : (-1000 - tid);
-    unsigned int nat_eq;
-    asm("match.any.sync.b32 %0, %1, %2;" : "=r"(nat_eq) : "r"(nat_key), "r"(0xffffffffu));
+    unsigned int nat_eq = w24_match_any_sync_b32(nat_key);
     int nat_leader_lane = __ffs((int)nat_eq) - 1;
     bool is_nat_leader = nat_flag && (tid == nat_leader_lane);
     unsigned int nat_ballot = __ballot_sync(0xffffffffu, is_nat_leader);
@@ -539,8 +564,7 @@ extern "C" __global__ void moe_split_coalesce_m4_nat_w2_kernel(
 
     // B. Deduplicate W2_G128 active slots
     int w2_key = w2_flag ? eid : (-2000 - tid);
-    unsigned int w2_eq;
-    asm("match.any.sync.b32 %0, %1, %2;" : "=r"(w2_eq) : "r"(w2_key), "r"(0xffffffffu));
+    unsigned int w2_eq = w24_match_any_sync_b32(w2_key);
     int w2_leader_lane = __ffs((int)w2_eq) - 1;
     bool is_w2_leader = w2_flag && (tid == w2_leader_lane);
     unsigned int w2_ballot = __ballot_sync(0xffffffffu, is_w2_leader);

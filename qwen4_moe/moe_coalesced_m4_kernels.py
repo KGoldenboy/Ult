@@ -272,6 +272,22 @@ __device__ __forceinline__ void warp_store_m4(
 // ============================================================================
 // 1. moe_coalesce_m4_kernel: grid=(1,), block=(32,), < 0.5 us, ZERO CPU sync!
 // ============================================================================
+__device__ __forceinline__ unsigned int moe_match_any_sync_b32(int key) {
+#if __CUDA_ARCH__ >= 700
+    unsigned int eq;
+    asm("match.any.sync.b32 %0, %1, %2;" : "=r"(eq) : "r"(key), "r"(0xffffffffu));
+    return eq;
+#else
+    unsigned int eq = 0;
+    #pragma unroll
+    for (int lane = 0; lane < 32; ++lane) {
+        int other = __shfl_sync(0xffffffffu, key, lane);
+        if (other == key) eq |= (1u << lane);
+    }
+    return eq;
+#endif
+}
+
 extern "C" __global__ void moe_coalesce_m4_kernel(
     const int* __restrict__ topk_ids,
     int* __restrict__ unique_eids,
@@ -285,8 +301,7 @@ extern "C" __global__ void moe_coalesce_m4_kernel(
     unsigned int valid_mask = (n_total >= 32) ? 0xffffffffu : ((1u << n_total) - 1u);
     int my_eid = (tid < n_total) ? topk_ids[tid] : (-1 - tid);
 
-    unsigned int eq_mask;
-    asm("match.any.sync.b32 %0, %1, %2;" : "=r"(eq_mask) : "r"(my_eid), "r"(0xffffffffu));
+    unsigned int eq_mask = moe_match_any_sync_b32(my_eid);
     eq_mask &= valid_mask;
 
     int leader = __ffs((int)eq_mask) - 1;

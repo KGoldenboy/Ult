@@ -33,7 +33,10 @@ import numpy as np
 import torch
 
 
-DEFAULT_MODEL_DIR = r"E:\models\Qwen4-35B-A3B-UD-IQ2_S\UD-IQ2_S"
+_MODELS_ROOT = os.environ.get("ULT_QWEN4_MODELS_DIR") or (
+    r"E:\models" if os.name == "nt" else os.path.join(os.path.expanduser("~"), ".cache", "ult", "models")
+)
+DEFAULT_MODEL_DIR = os.path.join(_MODELS_ROOT, "Qwen4-35B-A3B-UD-IQ2_S", "UD-IQ2_S")
 SHARD1_NAME = "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf"
 SHARD2_NAME = "Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf"
 
