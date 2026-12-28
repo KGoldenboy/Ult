@@ -4852,6 +4852,18 @@ __device__ __forceinline__ void dp4a_thread_coords(int tid, int& m0, int& n0) {
     n0 = n_group * 4;
 }
 
+__device__ __forceinline__ uint32_t dp4a_load_u32_safe(const void* ptr) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    if ((addr & 3u) == 0u) {
+        return __ldg(static_cast<const uint32_t*>(ptr));
+    }
+    const uint8_t* b = static_cast<const uint8_t*>(ptr);
+    return static_cast<uint32_t>(__ldg(b + 0)) |
+           (static_cast<uint32_t>(__ldg(b + 1)) << 8) |
+           (static_cast<uint32_t>(__ldg(b + 2)) << 16) |
+           (static_cast<uint32_t>(__ldg(b + 3)) << 24);
+}
+
 __device__ __forceinline__ uint4 dp4a_load_u4_safe(const void* ptr) {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
     if ((addr & 15u) == 0u) {
@@ -5028,7 +5040,7 @@ __device__ __forceinline__ void dp4a_stage_b_q4k_sb(
             uint32_t v = 0u;
             if (gn < N) {
                 const BlockQ4_K* blk = weights + static_cast<int64_t>(gn) * n_blocks + b;
-                v = __ldg(reinterpret_cast<const uint32_t*>(blk) + 4 + w);
+                v = dp4a_load_u32_safe(reinterpret_cast<const uint8_t*>(blk) + 16u + w * 4u);
             }
             sm.w[c][k][dp4a_swz_row(n, c, k)] = v;
         }
@@ -5257,7 +5269,6 @@ __device__ __forceinline__ void dp4a_store_tile_bf16(
     const bool full = (row_base + 3 < M) && (col_base + 3 < N) &&
                       ((reinterpret_cast<uintptr_t>(out) & 7u) == 0u) && ((N & 3) == 0);
     if (full) {
-        uint16_t* dummy = nullptr; (void)dummy;
 #pragma unroll
         for (int rm = 0; rm < 4; ++rm) {
             const int64_t off = static_cast<int64_t>(row_base + rm) * N + col_base;
@@ -5292,6 +5303,8 @@ __global__ __launch_bounds__(NTHREADS) void prefill_dp4a_q4k_kernel(
 ) {
     static_assert(BM / 4 == (BM / 32) * 8 && BN / 4 == (BN / 16) * 4, "tile shape");
     static_assert(NTHREADS == (BM / 4) * (BN / 4), "thread count");
+    static_assert(sizeof(Dp4aSmemA<BM>) + sizeof(Dp4aSmemBQ4k<BN>) <= 49152u,
+                  "sm_61 DP4A Q4_K prefill SMEM must fit 48 KiB/CTA");
     __shared__ Dp4aSmemA<BM>    sa;
     __shared__ Dp4aSmemBQ4k<BN> sb;
     const int tid      = static_cast<int>(threadIdx.x);
@@ -5326,6 +5339,8 @@ __global__ __launch_bounds__(NTHREADS) void prefill_dp4a_q6k_soa_kernel(
     uint16_t*        __restrict__ out_bf16,
     int M, int N, int K, size_t row_stride
 ) {
+    static_assert(sizeof(Dp4aSmemA<BM>) + sizeof(Dp4aSmemBQ6k<BN>) <= 49152u,
+                  "sm_61 DP4A Q6_K prefill SMEM must fit 48 KiB/CTA");
     __shared__ Dp4aSmemA<BM>    sa;
     __shared__ Dp4aSmemBQ6k<BN> sb;
     const int tid      = static_cast<int>(threadIdx.x);
@@ -5362,6 +5377,10 @@ void prefill_dp4a_q4k_swiglu_q8_1_kernel(
     BlockQ8_1*       __restrict__ out_q8,
     int M, int I, int K
 ) {
+    /* 64x64 sits at the exact 49152 B GP104 SMEM ceiling (2 CTAs/SM). */
+    static_assert(sizeof(Dp4aSmemA<BM>) + sizeof(Dp4aSmemBQ4k<BN>) +
+                      sizeof(float) * BM * BN <= 49152u,
+                  "sm_61 DP4A SwiGLU prefill SMEM must fit 48 KiB/CTA");
     __shared__ Dp4aSmemA<BM>    sa;
     __shared__ Dp4aSmemBQ4k<BN> sb;
     __shared__ __align__(16) float sm_out[BM * BN];
@@ -5452,6 +5471,8 @@ __global__ __launch_bounds__(NTHREADS) void prefill_dp4a_q4k_qkv_gate_kernel(
     uint16_t*        __restrict__ out_gate_opt,
     int M, int dim_q, int dim_kv, int dim_gate, int K
 ) {
+    static_assert(sizeof(Dp4aSmemA<BM>) + sizeof(Dp4aSmemBQ4k<BN>) <= 49152u,
+                  "sm_61 DP4A QKV+gate prefill SMEM must fit 48 KiB/CTA");
     __shared__ Dp4aSmemA<BM>    sa;
     __shared__ Dp4aSmemBQ4k<BN> sb;
     const int tq = (dim_q + BN - 1) / BN;
