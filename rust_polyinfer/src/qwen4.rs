@@ -5,7 +5,7 @@
 //! Frees ~450-500 MB PyTorch CUDA context VRAM -> +40 MORE Zipfian hot experts/layer in VRAM
 //! (~205-210/256 = 99.5%+ VRAM hit rate!) with < 5 us host launch overhead!
 
-#![allow(dead_code)]
+#![allow(dead_code, non_snake_case)]
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -73,7 +73,7 @@ unsafe fn CreateFileW(
     _lp_file_name: *const u16, _dw_desired_access: u32, _dw_share_mode: u32,
     _lp_security_attributes: *mut c_void, _dw_creation_disposition: u32,
     _dw_flags_and_attributes: u32, _h_template_file: *mut c_void,
-) -> *mut c_void { std::ptr::null_mut() }
+) -> *mut c_void { WIN32_INVALID_HANDLE as *mut c_void }
 #[cfg(not(windows))]
 unsafe fn ReadFile(
     _h_file: *mut c_void, _lp_buffer: *mut c_void, _n_number_of_bytes_to_read: u32,

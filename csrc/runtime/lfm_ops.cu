@@ -27,9 +27,10 @@ inline int ops_gpu_sm_count() {
 /* Split count chosen to saturate caps.num_sms (14 for n_kv=8, 28 for n_kv=4 on RTX 3060; 10/20 on GTX 1080). */
 inline int attn_launch_splits(int n_kv) {
     const int sms = ops_gpu_sm_count();
+    const int cap = (n_kv == 8) ? (kMaxAttnSplits / 2) : kMaxAttnSplits;
     const int target = (n_kv == 8) ? (sms / 2) : sms;
     const int clamped = (target < 1) ? 1 : target;
-    return (clamped < kMaxAttnSplits) ? clamped : kMaxAttnSplits;
+    return (clamped < cap) ? clamped : cap;
 }
 
 /* Zero-conflict bijective SmemQ8Int4Swiz64[2] helpers (5,120 B, 1x bank-free LDS.128 / LDS.64!).

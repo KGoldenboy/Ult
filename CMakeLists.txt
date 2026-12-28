@@ -52,7 +52,7 @@ if(MSVC)
     )
 else()
     target_compile_options(ult_compile_options INTERFACE
-        $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -mavx2 -mfma -mf16c>
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
         $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>
     )
     if(UNIX)
@@ -211,6 +211,7 @@ target_compile_options(ult_bare_bench PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/W4 /O2 /permissive- /Zc:__cplusplus>
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -O2>
 )
+target_compile_definitions(ult_bare_bench PRIVATE ULT_CUBIN_ARCH="${ULT_PRIMARY_ARCH}")
 if(WIN32)
     target_link_libraries(ult_bare_bench PRIVATE kernel32)
 elseif(UNIX)
@@ -228,8 +229,10 @@ target_include_directories(ult_cpu PUBLIC
 )
 if(MSVC)
     target_compile_options(ult_cpu PRIVATE /W4 /O2 /arch:AVX2 /permissive- /Zc:__cplusplus)
-else()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
     target_compile_options(ult_cpu PRIVATE -Wall -Wextra -O3 -mavx2 -mfma -mf16c)
+else()
+    target_compile_options(ult_cpu PRIVATE -Wall -Wextra -O3)
 endif()
 
 add_library(ult_runtime STATIC
@@ -277,8 +280,10 @@ add_executable(ult_cpu_bench
 target_link_libraries(ult_cpu_bench PRIVATE ult_cpu)
 if(MSVC)
     target_compile_options(ult_cpu_bench PRIVATE /W4 /O2 /arch:AVX2 /permissive- /Zc:__cplusplus)
-else()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
     target_compile_options(ult_cpu_bench PRIVATE -Wall -Wextra -O3 -mavx2 -mfma -mf16c)
+else()
+    target_compile_options(ult_cpu_bench PRIVATE -Wall -Wextra -O3)
 endif()
 add_test(NAME ult_cpu_avx2_parity COMMAND ult_cpu_bench --verify-only)
 

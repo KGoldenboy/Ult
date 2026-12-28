@@ -114,6 +114,14 @@ class _NvrtcApi:
             dll = ctypes.WinDLL(nvrtc_path)
         else:
             candidates: List[str] = []
+            # Explicit override first (CUDA 13.x dropped compute_61; use CUDA 12.x NVRTC for Pascal).
+            nvrtc_override = os.environ.get("ULT_NVRTC_LIB")
+            if nvrtc_override:
+                candidates.append(nvrtc_override)
+            cuda_home = os.environ.get("CUDA_HOME")
+            if cuda_home:
+                for sub in ("lib64", "lib"):
+                    candidates += sorted(glob.glob(os.path.join(cuda_home, sub, "libnvrtc.so*")))
             if os.path.isdir(torch_lib_dir):
                 candidates += sorted(glob.glob(os.path.join(torch_lib_dir, "libnvrtc.so*")))
             candidates += [
@@ -132,7 +140,7 @@ class _NvrtcApi:
                     last_err = exc
             if dll is None:
                 raise FileNotFoundError(
-                    f"libnvrtc.so not found (searched torch lib dir {torch_lib_dir} and system paths)"
+                    f"libnvrtc.so not found (searched ULT_NVRTC_LIB, CUDA_HOME, torch lib dir {torch_lib_dir} and system paths)"
                 ) from last_err
         self.dll = dll
 

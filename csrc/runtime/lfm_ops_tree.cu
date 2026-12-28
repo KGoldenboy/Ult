@@ -1405,9 +1405,9 @@ void launch_qk_norm_rope_tree_kv_q8(
 static inline int tree_launch_splits_for(int n_kv) {
     const int sms = ult::query_device_caps().num_sms;
     const int eff_sms = (sms > 0) ? sms : kTreeMaxAttnSplits;
+    const int cap = (n_kv == 8) ? (kTreeMaxAttnSplits / 2) : kTreeMaxAttnSplits;
     const int raw_splits = (n_kv == 8) ? (eff_sms / 2) : eff_sms;
-    return (raw_splits < 1) ? 1
-         : ((raw_splits < kTreeMaxAttnSplits) ? raw_splits : kTreeMaxAttnSplits);
+    return (raw_splits < 1) ? 1 : ((raw_splits < cap) ? raw_splits : cap);
 }
 
 bool launch_gqa_tree_f16_q8_1(

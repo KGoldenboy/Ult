@@ -413,13 +413,18 @@ __device__ __forceinline__ uint32_t shfl_xor_sync_u32(uint32_t mask, uint32_t va
 #if defined(__CUDACC__)
 template <int Tag>
 inline cudaError_t enable_max_smem_carveout_once(const void* fn, int bytes) {
-    const ult::DeviceCaps& caps = ult::query_device_caps();
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return cudaSuccess;
+    }
+    const ult::DeviceCaps& caps = ult::query_device_caps(dev);
     if (bytes > 49152 && caps.max_smem_per_block_optin < bytes) {
         return cudaSuccess;
     }
-    static bool done = false;
-    if (!done) {
-        done = true;
+    thread_local int cached_dev = -1;
+    if (dev != cached_dev) {
+        cached_dev = dev;
         if (bytes > 49152) {
             cudaError_t err = cudaFuncSetAttribute(
                 fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
