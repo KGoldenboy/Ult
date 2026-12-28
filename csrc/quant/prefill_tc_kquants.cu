@@ -4771,406 +4771,676 @@ void prefill_tc_q6k_soa_128x128_sk_kernel(
 
 
 /* =========================================================================
- * sm_61 (Pascal) DP4A batched prefill fallback kernels.
- *   - Tiled over M (BM=16) and N (BN=32), <= 16 KiB static SMEM/CTA.
- *   - Reuses Q8_1 activations staged per K=256 super-block in SMEM + __dp4a.
- *   - Compiled for all device architectures; dispatched at runtime when !can_use_ampere_tc().
+ * sm_61 (Pascal) DP4A batched prefill kernels (Wave: 2D register-blocked tile).
+ *   - 4x4 outputs/thread (RM=4 rows, RN=4 cols), warp = 8 M-groups x 4 N-groups.
+ *   - Transposed + XOR-swizzled SMEM layouts for 128-bit conflict-free LDS.
+ *   - Q4_K headers/scales/mins pre-decoded once per CTA in SMEM; activations
+ *     (Q8_1) transposed + f16->f32 decoded once per CTA in SMEM.
+ *   - Q6_K_SoA weights unpacked to int8 words once per CTA in SMEM.
+ *   - Grid is (M_tiles, N_tiles) so blockIdx.x (M) varies fastest for L2 reuse.
+ *   - <= 48 KiB static SMEM/CTA; compiled for all arches, dispatched when !TC.
  * ========================================================================= */
 
-constexpr int kDp4aBM      = 16;
-constexpr int kDp4aBN      = 32;
-constexpr int kDp4aThreads = 128;
+template <int BM>
+struct alignas(16) Dp4aSmemA {
+    float    xd[8][BM];
+    float    xs[8][BM];
+    uint32_t x[8][8][BM];
+};
 
-__device__ __forceinline__ float dp4a_q4k_block_smem(
-    const BlockQ8_1 (&a8)[8],
-    const BlockQ4_K& w
-) {
-    const uint4 hdr = *reinterpret_cast<const uint4*>(&w);
-    const float d    = ult::f16_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
-    const float dmin = ult::f16_to_f32(static_cast<uint16_t>(hdr.x >> 16));
-    const uint32_t s0  = hdr.y;
-    const uint32_t s1  = hdr.z;
-    const uint32_t s2  = hdr.w;
-    const uint32_t d03 = s0 & 0x3F3F3F3Fu;
-    const uint32_t m03 = s1 & 0x3F3F3F3Fu;
-    const uint32_t d47 = (s2 & 0x0F0F0F0Fu) | ((s0 >> 2) & 0x30303030u);
-    const uint32_t m47 = ((s2 >> 4) & 0x0F0F0F0Fu) | ((s1 >> 2) & 0x30303030u);
+template <int BN>
+struct alignas(16) Dp4aSmemBQ4k {
+    float    wsc[8][BN];
+    float    wmn[8][BN];
+    uint32_t w[4][8][BN];
+};
 
-    float sum_d = 0.0f;
-    float sum_m = 0.0f;
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        const uint32_t dp = (c < 2) ? d03 : d47;
-        const uint32_t mp = (c < 2) ? m03 : m47;
-        const int sh0 = (c & 1) * 16;
-        const float sc0 = ult::quant::q4k_u8_to_f32_shift(dp, sh0);
-        const float sc1 = ult::quant::q4k_u8_to_f32_shift(dp, sh0 + 8);
-        const float mn0 = ult::quant::q4k_u8_to_f32_shift(mp, sh0);
-        const float mn1 = ult::quant::q4k_u8_to_f32_shift(mp, sh0 + 8);
-        const BlockQ8_1& bq0 = a8[2 * c + 0];
-        const BlockQ8_1& bq1 = a8[2 * c + 1];
-        const int32_t* x0 = reinterpret_cast<const int32_t*>(bq0.qs);
-        const int32_t* x1 = reinterpret_cast<const int32_t*>(bq1.qs);
-        const uint32_t* qs = reinterpret_cast<const uint32_t*>(w.qs + c * 32);
-        int32_t dot0 = 0;
-        int32_t dot1 = 0;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const uint32_t v = qs[k];
-            dot0 = ult::quant::dp4a(static_cast<int32_t>(v & 0x0F0F0F0Fu), x0[k], dot0);
-            dot1 = ult::quant::dp4a(static_cast<int32_t>((v >> 4) & 0x0F0F0F0Fu), x1[k], dot1);
-        }
-        const float dx0 = ult::f16_to_f32(bq0.d_f16);
-        const float sx0 = ult::f16_to_f32(bq0.s_f16);
-        const float dx1 = ult::f16_to_f32(bq1.d_f16);
-        const float sx1 = ult::f16_to_f32(bq1.s_f16);
-        sum_d = fmaf(sc0 * dx0, ult::quant::q4k_i32_to_f32_magic(dot0), sum_d);
-        sum_d = fmaf(sc1 * dx1, ult::quant::q4k_i32_to_f32_magic(dot1), sum_d);
-        sum_m = fmaf(mn0, sx0, sum_m);
-        sum_m = fmaf(mn1, sx1, sum_m);
-    }
-    return fmaf(d, sum_d, -dmin * sum_m);
+template <int BN>
+struct alignas(16) Dp4aSmemBQ6k {
+    float    wsc[16][BN];
+    uint32_t w[8][8][BN];
+};
+
+constexpr int kDp4aQ4kBM      = 64;
+constexpr int kDp4aQ4kBN      = 64;
+constexpr int kDp4aQ4kThreads = 256;
+constexpr int kDp4aQ6kBM      = 64;
+constexpr int kDp4aQ6kBN      = 64;
+constexpr int kDp4aQ6kThreads = 256;
+constexpr int kDp4aSwiBM      = 64;
+constexpr int kDp4aSwiBN      = 64;
+constexpr int kDp4aSwiThreads = 256;
+constexpr int kDp4aQkvBM      = 64;
+constexpr int kDp4aQkvBN      = 64;
+constexpr int kDp4aQkvThreads = 256;
+
+__device__ __forceinline__ int dp4a_swz_row(int row, int q, int k) {
+    /* XOR-swizzle 4-row groups: keeps each thread's 4 rows contiguous/16B aligned,
+     * spreads staging stores and compute loads across all 32 banks. */
+    return (((row >> 2) ^ ((q + k) & 7)) << 2) | (row & 3);
 }
 
-__device__ __forceinline__ float dp4a_q6k_block_smem(
-    const BlockQ8_1 (&a8)[8],
-    const uint4 (&ql)[8],
-    const uint4 (&qh)[4],
-    const uint4& sc_u4,
-    uint16_t d_bits
-) {
-    const uint8_t* ql_row = reinterpret_cast<const uint8_t*>(ql);
-    const uint8_t* qh_row = reinterpret_cast<const uint8_t*>(qh);
-    const int8_t*  sc_row = reinterpret_cast<const int8_t*>(&sc_u4);
-    const float d = ult::f16_to_f32(d_bits);
-    float sum = 0.0f;
-
-#pragma unroll
-    for (int n = 0; n < 2; ++n) {
-        const uint8_t* ql_base = ql_row + n * 64;
-        const uint8_t* qh_base = qh_row + n * 32;
-        const int8_t*  sc_base = sc_row + n * 8;
-        const BlockQ8_1* bq = a8 + n * 4;
-        const float dx0 = ult::f16_to_f32(bq[0].d_f16);
-        const float dx1 = ult::f16_to_f32(bq[1].d_f16);
-        const float dx2 = ult::f16_to_f32(bq[2].d_f16);
-        const float dx3 = ult::f16_to_f32(bq[3].d_f16);
-        const int32_t* x0 = reinterpret_cast<const int32_t*>(bq[0].qs);
-        const int32_t* x1 = reinterpret_cast<const int32_t*>(bq[1].qs);
-        const int32_t* x2 = reinterpret_cast<const int32_t*>(bq[2].qs);
-        const int32_t* x3 = reinterpret_cast<const int32_t*>(bq[3].qs);
-#pragma unroll
-        for (int sub = 0; sub < 2; ++sub) {
-            const int byte_off = sub * 16;
-            const int x_off    = sub * 4;
-            int32_t dot0 = 0, dot1 = 0, dot2 = 0, dot3 = 0;
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const uint32_t ql0 = reinterpret_cast<const uint32_t*>(ql_base + byte_off + k * 4)[0];
-                const uint32_t ql1 = reinterpret_cast<const uint32_t*>(ql_base + 32 + byte_off + k * 4)[0];
-                const uint32_t qh0 = reinterpret_cast<const uint32_t*>(qh_base + byte_off + k * 4)[0];
-                const uint32_t w0 = (ql0 & 0x0F0F0F0Fu) | ((qh0 & 0x03030303u) << 4);
-                const uint32_t w1 = (ql1 & 0x0F0F0F0Fu) | (((qh0 >> 2) & 0x03030303u) << 4);
-                const uint32_t w2 = ((ql0 >> 4) & 0x0F0F0F0Fu) | (((qh0 >> 4) & 0x03030303u) << 4);
-                const uint32_t w3 = ((ql1 >> 4) & 0x0F0F0F0Fu) | (((qh0 >> 6) & 0x03030303u) << 4);
-                dot0 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w0), x0[x_off + k], dot0);
-                dot1 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w1), x1[x_off + k], dot1);
-                dot2 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w2), x2[x_off + k], dot2);
-                dot3 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w3), x3[x_off + k], dot3);
-            }
-            const int32_t sc0 = static_cast<int32_t>(sc_base[0 + sub]);
-            const int32_t sc1 = static_cast<int32_t>(sc_base[2 + sub]);
-            const int32_t sc2 = static_cast<int32_t>(sc_base[4 + sub]);
-            const int32_t sc3 = static_cast<int32_t>(sc_base[6 + sub]);
-            sum = fmaf(dx0, static_cast<float>(sc0 * dot0), sum);
-            sum = fmaf(dx1, static_cast<float>(sc1 * dot1), sum);
-            sum = fmaf(dx2, static_cast<float>(sc2 * dot2), sum);
-            sum = fmaf(dx3, static_cast<float>(sc3 * dot3), sum);
-        }
-    }
-    return d * sum;
+template <int BM>
+__device__ __forceinline__ uint4 dp4a_load_x4(const uint32_t (&x)[8][8][BM], int q, int k, int m0) {
+    const int blk = ((m0 >> 2) ^ ((q + k) & 7)) << 2;
+    return *reinterpret_cast<const uint4*>(&x[q][k][blk]);
 }
 
-__device__ __forceinline__ void dp4a_stage_a_superblock(
-    BlockQ8_1 (&sm_a)[kDp4aBM][8],
-    const BlockQ8_1* __restrict__ activations,
-    int bm_base, int b, int M, int n_q8, int tid
-) {
-    const int m  = tid >> 3;
-    const int q  = tid & 7;
-    const int gm = bm_base + m;
-    uint32_t* dst32 = reinterpret_cast<uint32_t*>(&sm_a[m][q]);
-    if (gm < M) {
-        const BlockQ8_1* src = activations + static_cast<int64_t>(gm) * n_q8 + (b << 3) + q;
-        if ((reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
-            const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src);
-#pragma unroll
-            for (int i = 0; i < 9; ++i) dst32[i] = __ldg(src32 + i);
-        } else {
-            const uint8_t* src8 = reinterpret_cast<const uint8_t*>(src);
-            uint8_t* dst8 = reinterpret_cast<uint8_t*>(&sm_a[m][q]);
-#pragma unroll
-            for (int i = 0; i < static_cast<int>(sizeof(BlockQ8_1)); ++i) {
-                dst8[i] = __ldg(src8 + i);
-            }
-        }
-    } else {
-#pragma unroll
-        for (int i = 0; i < 9; ++i) dst32[i] = 0u;
-    }
+template <int BN>
+__device__ __forceinline__ uint4 dp4a_load_w4_4x8(const uint32_t (&w)[4][8][BN], int q, int k, int n0) {
+    const int blk = ((n0 >> 2) ^ ((q + k) & 7)) << 2;
+    return *reinterpret_cast<const uint4*>(&w[q][k][blk]);
 }
 
-__device__ __forceinline__ uint32_t dp4a_load_u32_unaligned(const void* ptr) {
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-    if ((addr & 3u) == 0u) return __ldg(static_cast<const uint32_t*>(ptr));
-    const uint8_t* p = static_cast<const uint8_t*>(ptr);
-    return static_cast<uint32_t>(__ldg(p + 0)) |
-           (static_cast<uint32_t>(__ldg(p + 1)) << 8) |
-           (static_cast<uint32_t>(__ldg(p + 2)) << 16) |
-           (static_cast<uint32_t>(__ldg(p + 3)) << 24);
+template <int BN>
+__device__ __forceinline__ uint4 dp4a_load_w4_8x8(const uint32_t (&w)[8][8][BN], int q, int k, int n0) {
+    const int blk = ((n0 >> 2) ^ ((q + k) & 7)) << 2;
+    return *reinterpret_cast<const uint4*>(&w[q][k][blk]);
 }
 
-__device__ __forceinline__ void dp4a_stage_q4k_superblock(
-    BlockQ4_K (&sm_b)[kDp4aBN],
-    const BlockQ4_K* __restrict__ weights,
-    int n_base, int N, int n_blocks, int b, int tid
-) {
-    constexpr int kWordsPerRow = static_cast<int>(sizeof(BlockQ4_K)) / 4; /* 36 */
-    for (int idx = tid; idx < kDp4aBN * kWordsPerRow; idx += kDp4aThreads) {
-        const int r  = idx / kWordsPerRow;
-        const int wd = idx - r * kWordsPerRow;
-        const int gn = n_base + r;
-        uint32_t* dst = reinterpret_cast<uint32_t*>(&sm_b[r]);
-        if (gn < N) {
-            const BlockQ4_K* blk = weights + static_cast<int64_t>(gn) * n_blocks + b;
-            if ((reinterpret_cast<uintptr_t>(blk) & 3u) == 0u) {
-                dst[wd] = __ldg(reinterpret_cast<const uint32_t*>(blk) + wd);
-            } else {
-                dst[wd] = dp4a_load_u32_unaligned(reinterpret_cast<const uint8_t*>(blk) + wd * 4);
-            }
-        } else {
-            dst[wd] = 0u;
-        }
-    }
+template <int BM, int BN>
+__device__ __forceinline__ void dp4a_thread_coords(int tid, int& m0, int& n0) {
+    constexpr int MG = BM / 4;
+    constexpr int kMSlots = MG / 8;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int m_slot = warp % kMSlots;
+    const int n_slot = warp / kMSlots;
+    const int m_group = m_slot * 8 + (lane & 7);
+    const int n_group = n_slot * 4 + (lane >> 3);
+    m0 = m_group * 4;
+    n0 = n_group * 4;
 }
 
-__device__ __forceinline__ uint4 dp4a_load_u4_unaligned(const void* ptr) {
+__device__ __forceinline__ uint4 dp4a_load_u4_safe(const void* ptr) {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
     if ((addr & 15u) == 0u) {
-        return ult::ptx::ldg_u4(ptr);
+        return __ldg(static_cast<const uint4*>(ptr));
     }
     if ((addr & 3u) == 0u) {
         const uint32_t* q = static_cast<const uint32_t*>(ptr);
         return make_uint4(__ldg(q + 0), __ldg(q + 1), __ldg(q + 2), __ldg(q + 3));
     }
-    const uint16_t* q = static_cast<const uint16_t*>(ptr);
-    const uint32_t w0 = static_cast<uint32_t>(__ldg(q + 0)) | (static_cast<uint32_t>(__ldg(q + 1)) << 16);
-    const uint32_t w1 = static_cast<uint32_t>(__ldg(q + 2)) | (static_cast<uint32_t>(__ldg(q + 3)) << 16);
-    const uint32_t w2 = static_cast<uint32_t>(__ldg(q + 4)) | (static_cast<uint32_t>(__ldg(q + 5)) << 16);
-    const uint32_t w3 = static_cast<uint32_t>(__ldg(q + 6)) | (static_cast<uint32_t>(__ldg(q + 7)) << 16);
-    return make_uint4(w0, w1, w2, w3);
+    const uint8_t* b = static_cast<const uint8_t*>(ptr);
+    uint32_t w[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        w[i] = static_cast<uint32_t>(__ldg(b + i * 4 + 0)) |
+               (static_cast<uint32_t>(__ldg(b + i * 4 + 1)) << 8) |
+               (static_cast<uint32_t>(__ldg(b + i * 4 + 2)) << 16) |
+               (static_cast<uint32_t>(__ldg(b + i * 4 + 3)) << 24);
+    }
+    return make_uint4(w[0], w[1], w[2], w[3]);
 }
 
-__device__ __forceinline__ void dp4a_stage_q6k_superblock(
-    uint4 (&sm_ql)[kDp4aBN][8],
-    uint4 (&sm_qh)[kDp4aBN][4],
-    uint4 (&sm_sc)[kDp4aBN],
-    uint16_t (&sm_d)[kDp4aBN],
-    const uint8_t* __restrict__ weights_soa,
-    size_t row_stride,
-    int n_base, int N, int n_blocks, int b, int tid
+__device__ __forceinline__ void dp4a_load_q8_block(
+    const BlockQ8_1* __restrict__ src,
+    uint32_t& w0,
+    uint32_t (&qsw)[8]
 ) {
-    constexpr int kItemsPerRow = 13; /* 8 ql + 4 qh + 1 sc uint4 */
-    for (int idx = tid; idx < kDp4aBN * kItemsPerRow; idx += kDp4aThreads) {
-        const int r     = idx / kItemsPerRow;
-        const int which = idx - r * kItemsPerRow;
-        const int gn    = n_base + r;
-        if (gn < N) {
-            const uint8_t* rp = weights_soa + static_cast<size_t>(gn) * row_stride;
-            if (which < 8) {
-                sm_ql[r][which] = dp4a_load_u4_unaligned(rp + static_cast<size_t>(b) * 128u + which * 16u);
-            } else if (which < 12) {
-                sm_qh[r][which - 8] = dp4a_load_u4_unaligned(
-                    rp + static_cast<size_t>(n_blocks) * 128u +
-                    static_cast<size_t>(b) * 64u + (which - 8) * 16u);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
+    if ((addr & 7u) == 0u) {
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(src);
+        const uint2 p0 = __ldg(reinterpret_cast<const uint2*>(b + 0));
+        const uint2 p1 = __ldg(reinterpret_cast<const uint2*>(b + 8));
+        const uint2 p2 = __ldg(reinterpret_cast<const uint2*>(b + 16));
+        const uint2 p3 = __ldg(reinterpret_cast<const uint2*>(b + 24));
+        w0 = p0.x;
+        qsw[0] = p0.y; qsw[1] = p1.x; qsw[2] = p1.y; qsw[3] = p2.x;
+        qsw[4] = p2.y; qsw[5] = p3.x; qsw[6] = p3.y;
+        qsw[7] = __ldg(reinterpret_cast<const uint32_t*>(b + 32));
+    } else if ((addr & 7u) == 4u) {
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(src);
+        w0 = __ldg(reinterpret_cast<const uint32_t*>(b));
+        const uint2 p0 = __ldg(reinterpret_cast<const uint2*>(b + 4));
+        const uint2 p1 = __ldg(reinterpret_cast<const uint2*>(b + 12));
+        const uint2 p2 = __ldg(reinterpret_cast<const uint2*>(b + 20));
+        const uint2 p3 = __ldg(reinterpret_cast<const uint2*>(b + 28));
+        qsw[0] = p0.x; qsw[1] = p0.y; qsw[2] = p1.x; qsw[3] = p1.y;
+        qsw[4] = p2.x; qsw[5] = p2.y; qsw[6] = p3.x; qsw[7] = p3.y;
+    } else {
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(src);
+        w0 = static_cast<uint32_t>(__ldg(b + 0)) |
+             (static_cast<uint32_t>(__ldg(b + 1)) << 8) |
+             (static_cast<uint32_t>(__ldg(b + 2)) << 16) |
+             (static_cast<uint32_t>(__ldg(b + 3)) << 24);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int off = 4 + k * 4;
+            qsw[k] = static_cast<uint32_t>(__ldg(b + off + 0)) |
+                     (static_cast<uint32_t>(__ldg(b + off + 1)) << 8) |
+                     (static_cast<uint32_t>(__ldg(b + off + 2)) << 16) |
+                     (static_cast<uint32_t>(__ldg(b + off + 3)) << 24);
+        }
+    }
+}
+
+template <int BM, int NTHREADS>
+__device__ __forceinline__ void dp4a_stage_a_sb(
+    Dp4aSmemA<BM>&          sm,
+    const BlockQ8_1* __restrict__ activations,
+    int bm_base, int b, int M, int n_q8, int tid, bool full_m
+) {
+    if (full_m) {
+        for (int idx = tid; idx < BM * 8; idx += NTHREADS) {
+            const int m = idx >> 3;
+            const int q = idx & 7;
+            const int gm = bm_base + m;
+            const BlockQ8_1* src = activations + static_cast<int64_t>(gm) * n_q8 + (b << 3) + q;
+            uint32_t w0, qsw[8];
+            dp4a_load_q8_block(src, w0, qsw);
+            sm.xd[q][m] = ult::f16_to_f32(static_cast<uint16_t>(w0 & 0xFFFFu));
+            sm.xs[q][m] = ult::f16_to_f32(static_cast<uint16_t>(w0 >> 16));
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                sm.x[q][k][dp4a_swz_row(m, q, k)] = qsw[k];
+            }
+        }
+    } else {
+        for (int idx = tid; idx < BM * 8; idx += NTHREADS) {
+            const int m  = idx >> 3;
+            const int q  = idx & 7;
+            const int gm = bm_base + m;
+            if (gm < M) {
+                const BlockQ8_1* src = activations + static_cast<int64_t>(gm) * n_q8 + (b << 3) + q;
+                uint32_t w0, qsw[8];
+                dp4a_load_q8_block(src, w0, qsw);
+                sm.xd[q][m] = ult::f16_to_f32(static_cast<uint16_t>(w0 & 0xFFFFu));
+                sm.xs[q][m] = ult::f16_to_f32(static_cast<uint16_t>(w0 >> 16));
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    sm.x[q][k][dp4a_swz_row(m, q, k)] = qsw[k];
+                }
             } else {
-                sm_sc[r] = dp4a_load_u4_unaligned(rp + static_cast<size_t>(n_blocks) * 192u + static_cast<size_t>(b) * 16u);
+                sm.xd[q][m] = 0.0f;
+                sm.xs[q][m] = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    sm.x[q][k][dp4a_swz_row(m, q, k)] = 0u;
+                }
+            }
+        }
+    }
+}
+
+template <int BN, int NTHREADS>
+__device__ __forceinline__ void dp4a_stage_b_q4k_sb(
+    Dp4aSmemBQ4k<BN>& sm,
+    const BlockQ4_K* __restrict__ weights,
+    int bn_base, int b, int N, int n_blocks, int tid, bool full_n
+) {
+    for (int n = tid; n < BN; n += NTHREADS) {
+        const int gn = bn_base + n;
+        if (full_n || gn < N) {
+            const uint4 hdr = dp4a_load_u4_safe(weights + static_cast<int64_t>(gn) * n_blocks + b);
+            const float d    = ult::f16_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+            const float dmin = ult::f16_to_f32(static_cast<uint16_t>(hdr.x >> 16));
+            const uint32_t s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
+            const uint32_t d03 = s0 & 0x3F3F3F3Fu;
+            const uint32_t m03 = s1 & 0x3F3F3F3Fu;
+            const uint32_t d47 = (s2 & 0x0F0F0F0Fu) | ((s0 >> 2) & 0x30303030u);
+            const uint32_t m47 = ((s2 >> 4) & 0x0F0F0F0Fu) | ((s1 >> 2) & 0x30303030u);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const uint32_t dp = (c < 2) ? d03 : d47;
+                const uint32_t mp = (c < 2) ? m03 : m47;
+                const int sh = (c & 1) * 16;
+                const float sc0 = ult::quant::q4k_u8_to_f32_shift(dp, sh);
+                const float sc1 = ult::quant::q4k_u8_to_f32_shift(dp, sh + 8);
+                const float mn0 = ult::quant::q4k_u8_to_f32_shift(mp, sh);
+                const float mn1 = ult::quant::q4k_u8_to_f32_shift(mp, sh + 8);
+                sm.wsc[2 * c + 0][n] = d * sc0;
+                sm.wsc[2 * c + 1][n] = d * sc1;
+                sm.wmn[2 * c + 0][n] = -dmin * mn0;
+                sm.wmn[2 * c + 1][n] = -dmin * mn1;
             }
         } else {
-            if (which < 8) sm_ql[r][which] = make_uint4(0u, 0u, 0u, 0u);
-            else if (which < 12) sm_qh[r][which - 8] = make_uint4(0u, 0u, 0u, 0u);
-            else sm_sc[r] = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                sm.wsc[s][n] = 0.0f;
+                sm.wmn[s][n] = 0.0f;
+            }
         }
     }
-    if (tid < kDp4aBN) {
-        const int gn = n_base + tid;
-        if (gn < N) {
-            const uint8_t* rp = weights_soa + static_cast<size_t>(gn) * row_stride;
-            sm_d[tid] = __ldg(reinterpret_cast<const uint16_t*>(rp + static_cast<size_t>(n_blocks) * 208u) + b);
-        } else {
-            sm_d[tid] = 0u;
+    if (full_n) {
+        for (int idx = tid; idx < BN * 8; idx += NTHREADS) {
+            const int n  = idx >> 3;
+            const int ch = idx & 7; /* 16B qs chunk = 4 words */
+            const int gn = bn_base + n;
+            const BlockQ4_K* blk = weights + static_cast<int64_t>(gn) * n_blocks + b;
+            const uint4 v = dp4a_load_u4_safe(reinterpret_cast<const uint8_t*>(blk) + 16u + ch * 16u);
+            const int c = ch >> 1;
+            const int k0 = (ch & 1) * 4;
+            const uint32_t wa[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int k = k0 + j;
+                sm.w[c][k][dp4a_swz_row(n, c, k)] = wa[j];
+            }
+        }
+    } else {
+        for (int idx = tid; idx < BN * 32; idx += NTHREADS) {
+            const int n = idx >> 5;
+            const int w = idx & 31;
+            const int c = w >> 3;
+            const int k = w & 7;
+            const int gn = bn_base + n;
+            uint32_t v = 0u;
+            if (gn < N) {
+                const BlockQ4_K* blk = weights + static_cast<int64_t>(gn) * n_blocks + b;
+                v = __ldg(reinterpret_cast<const uint32_t*>(blk) + 4 + w);
+            }
+            sm.w[c][k][dp4a_swz_row(n, c, k)] = v;
         }
     }
 }
 
-__global__ __launch_bounds__(kDp4aThreads, 4) void prefill_dp4a_q4k_kernel(
+template <int BM, int BN>
+__device__ __forceinline__ void dp4a_compute_q4k_sb(
+    const Dp4aSmemA<BM>&    sa,
+    const Dp4aSmemBQ4k<BN>& sb,
+    float                   (&acc)[4][4],
+    int m0, int n0
+) {
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        int32_t dot_lo[4][4];
+        int32_t dot_hi[4][4];
+#pragma unroll
+        for (int rm = 0; rm < 4; ++rm) {
+#pragma unroll
+            for (int rn = 0; rn < 4; ++rn) {
+                dot_lo[rm][rn] = 0;
+                dot_hi[rm][rn] = 0;
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint4 wv = dp4a_load_w4_4x8<BN>(sb.w, c, k, n0);
+            const uint4 xl = dp4a_load_x4<BM>(sa.x, 2 * c,     k, m0);
+            const uint4 xh = dp4a_load_x4<BM>(sa.x, 2 * c + 1, k, m0);
+            const uint32_t wlo[4] = {
+                wv.x & 0x0F0F0F0Fu, wv.y & 0x0F0F0F0Fu,
+                wv.z & 0x0F0F0F0Fu, wv.w & 0x0F0F0F0Fu };
+            const uint32_t whi[4] = {
+                (wv.x >> 4) & 0x0F0F0F0Fu, (wv.y >> 4) & 0x0F0F0F0Fu,
+                (wv.z >> 4) & 0x0F0F0F0Fu, (wv.w >> 4) & 0x0F0F0F0Fu };
+            const int32_t xla[4] = {
+                static_cast<int32_t>(xl.x), static_cast<int32_t>(xl.y),
+                static_cast<int32_t>(xl.z), static_cast<int32_t>(xl.w) };
+            const int32_t xha[4] = {
+                static_cast<int32_t>(xh.x), static_cast<int32_t>(xh.y),
+                static_cast<int32_t>(xh.z), static_cast<int32_t>(xh.w) };
+#pragma unroll
+            for (int rn = 0; rn < 4; ++rn) {
+#pragma unroll
+                for (int rm = 0; rm < 4; ++rm) {
+                    dot_lo[rm][rn] = ult::quant::dp4a(static_cast<int32_t>(wlo[rn]), xla[rm], dot_lo[rm][rn]);
+                    dot_hi[rm][rn] = ult::quant::dp4a(static_cast<int32_t>(whi[rn]), xha[rm], dot_hi[rm][rn]);
+                }
+            }
+        }
+        const float4 wsc0 = *reinterpret_cast<const float4*>(&sb.wsc[2 * c + 0][n0]);
+        const float4 wsc1 = *reinterpret_cast<const float4*>(&sb.wsc[2 * c + 1][n0]);
+        const float4 wmn0 = *reinterpret_cast<const float4*>(&sb.wmn[2 * c + 0][n0]);
+        const float4 wmn1 = *reinterpret_cast<const float4*>(&sb.wmn[2 * c + 1][n0]);
+        const float4 xd0  = *reinterpret_cast<const float4*>(&sa.xd[2 * c + 0][m0]);
+        const float4 xd1  = *reinterpret_cast<const float4*>(&sa.xd[2 * c + 1][m0]);
+        const float4 xs0  = *reinterpret_cast<const float4*>(&sa.xs[2 * c + 0][m0]);
+        const float4 xs1  = *reinterpret_cast<const float4*>(&sa.xs[2 * c + 1][m0]);
+        const float wsc0a[4] = {wsc0.x, wsc0.y, wsc0.z, wsc0.w};
+        const float wsc1a[4] = {wsc1.x, wsc1.y, wsc1.z, wsc1.w};
+        const float wmn0a[4] = {wmn0.x, wmn0.y, wmn0.z, wmn0.w};
+        const float wmn1a[4] = {wmn1.x, wmn1.y, wmn1.z, wmn1.w};
+        const float xd0a[4]  = {xd0.x, xd0.y, xd0.z, xd0.w};
+        const float xd1a[4]  = {xd1.x, xd1.y, xd1.z, xd1.w};
+        const float xs0a[4]  = {xs0.x, xs0.y, xs0.z, xs0.w};
+        const float xs1a[4]  = {xs1.x, xs1.y, xs1.z, xs1.w};
+#pragma unroll
+        for (int rm = 0; rm < 4; ++rm) {
+#pragma unroll
+            for (int rn = 0; rn < 4; ++rn) {
+                const float dlo = ult::quant::q4k_i32_to_f32_magic(dot_lo[rm][rn]);
+                const float dhi = ult::quant::q4k_i32_to_f32_magic(dot_hi[rm][rn]);
+                float a = acc[rm][rn];
+                a = fmaf(wsc0a[rn] * xd0a[rm], dlo, a);
+                a = fmaf(wsc1a[rn] * xd1a[rm], dhi, a);
+                a = fmaf(wmn0a[rn], xs0a[rm], a);
+                a = fmaf(wmn1a[rn], xs1a[rm], a);
+                acc[rm][rn] = a;
+            }
+        }
+    }
+}
+
+template <int BN, int NTHREADS>
+__device__ __forceinline__ void dp4a_stage_b_q6k_sb(
+    Dp4aSmemBQ6k<BN>& sm,
+    const uint8_t* __restrict__ weights_soa,
+    size_t row_stride,
+    int bn_base, int b, int N, int n_blocks, int tid, bool full_n
+) {
+    /* Unpack 6-bit -> signed int8 words, one 4-k uint4 group per thread. */
+    for (int idx = tid; idx < BN * 4; idx += NTHREADS) {
+        const int n      = idx >> 2;
+        const int group  = idx & 3;
+        const int n_half = group >> 1;
+        const int sub    = group & 1;
+        const int gn     = bn_base + n;
+        if (full_n || gn < N) {
+            const uint8_t* rp = weights_soa + static_cast<size_t>(gn) * row_stride;
+            const uint8_t* qlb = rp + static_cast<size_t>(b) * 128u + n_half * 64u + sub * 16u;
+            const uint8_t* qhb = rp + static_cast<size_t>(n_blocks) * 128u +
+                                 static_cast<size_t>(b) * 64u + n_half * 32u + sub * 16u;
+            const uint4 ql0v = __ldg(reinterpret_cast<const uint4*>(qlb));
+            const uint4 ql1v = __ldg(reinterpret_cast<const uint4*>(qlb + 32u));
+            const uint4 qh0v = __ldg(reinterpret_cast<const uint4*>(qhb));
+            const uint32_t ql0a[4] = {ql0v.x, ql0v.y, ql0v.z, ql0v.w};
+            const uint32_t ql1a[4] = {ql1v.x, ql1v.y, ql1v.z, ql1v.w};
+            const uint32_t qh0a[4] = {qh0v.x, qh0v.y, qh0v.z, qh0v.w};
+            const int q0 = n_half * 4;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t ql0 = ql0a[k];
+                const uint32_t ql1 = ql1a[k];
+                const uint32_t qh0 = qh0a[k];
+                uint32_t w0 = (ql0 & 0x0F0F0F0Fu) | ((qh0 & 0x03030303u) << 4);
+                uint32_t w1 = (ql1 & 0x0F0F0F0Fu) | (((qh0 >> 2) & 0x03030303u) << 4);
+                uint32_t w2 = ((ql0 >> 4) & 0x0F0F0F0Fu) | (((qh0 >> 4) & 0x03030303u) << 4);
+                uint32_t w3 = ((ql1 >> 4) & 0x0F0F0F0Fu) | (((qh0 >> 6) & 0x03030303u) << 4);
+                w0 = static_cast<uint32_t>(ult::quant::q6_sub32_i8x4(w0));
+                w1 = static_cast<uint32_t>(ult::quant::q6_sub32_i8x4(w1));
+                w2 = static_cast<uint32_t>(ult::quant::q6_sub32_i8x4(w2));
+                w3 = static_cast<uint32_t>(ult::quant::q6_sub32_i8x4(w3));
+                const int w = sub * 4 + k;
+                sm.w[q0 + 0][w][dp4a_swz_row(n, q0 + 0, w)] = w0;
+                sm.w[q0 + 1][w][dp4a_swz_row(n, q0 + 1, w)] = w1;
+                sm.w[q0 + 2][w][dp4a_swz_row(n, q0 + 2, w)] = w2;
+                sm.w[q0 + 3][w][dp4a_swz_row(n, q0 + 3, w)] = w3;
+            }
+        } else {
+            const int q0 = n_half * 4;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int w = sub * 4 + k;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    sm.w[q0 + j][w][dp4a_swz_row(n, q0 + j, w)] = 0u;
+                }
+            }
+        }
+    }
+    /* Pre-scale 16 int8 scales by block d (one thread per row). */
+    for (int n = tid; n < BN; n += NTHREADS) {
+        const int gn = bn_base + n;
+        if (full_n || gn < N) {
+            const uint8_t* rp = weights_soa + static_cast<size_t>(gn) * row_stride;
+            const uint4 sc_u4 = __ldg(reinterpret_cast<const uint4*>(
+                rp + static_cast<size_t>(n_blocks) * 192u + static_cast<size_t>(b) * 16u));
+            const uint16_t d_bits = __ldg(reinterpret_cast<const uint16_t*>(
+                rp + static_cast<size_t>(n_blocks) * 208u) + b);
+            const float d = ult::f16_to_f32(d_bits);
+            const uint32_t sw[4] = {sc_u4.x, sc_u4.y, sc_u4.z, sc_u4.w};
+#pragma unroll
+            for (int s = 0; s < 16; ++s) {
+                const int8_t sc = static_cast<int8_t>((sw[s >> 2] >> ((s & 3) * 8)) & 0xFFu);
+                sm.wsc[s][n] = d * static_cast<float>(static_cast<int32_t>(sc));
+            }
+        } else {
+#pragma unroll
+            for (int s = 0; s < 16; ++s) sm.wsc[s][n] = 0.0f;
+        }
+    }
+}
+
+template <int BM, int BN>
+__device__ __forceinline__ void dp4a_compute_q6k_sb(
+    const Dp4aSmemA<BM>&    sa,
+    const Dp4aSmemBQ6k<BN>& sb,
+    float                   (&acc)[4][4],
+    int m0, int n0
+) {
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        int32_t dot0[4][4];
+        int32_t dot1[4][4];
+#pragma unroll
+        for (int rm = 0; rm < 4; ++rm)
+#pragma unroll
+            for (int rn = 0; rn < 4; ++rn) { dot0[rm][rn] = 0; dot1[rm][rn] = 0; }
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int w = sub * 4 + k;
+                const uint4 wv = dp4a_load_w4_8x8<BN>(sb.w, q, w, n0);
+                const uint4 xv = dp4a_load_x4<BM>(sa.x, q, w, m0);
+                const int32_t wa[4] = {
+                    static_cast<int32_t>(wv.x), static_cast<int32_t>(wv.y),
+                    static_cast<int32_t>(wv.z), static_cast<int32_t>(wv.w) };
+                const int32_t xa[4] = {
+                    static_cast<int32_t>(xv.x), static_cast<int32_t>(xv.y),
+                    static_cast<int32_t>(xv.z), static_cast<int32_t>(xv.w) };
+#pragma unroll
+                for (int rn = 0; rn < 4; ++rn)
+#pragma unroll
+                    for (int rm = 0; rm < 4; ++rm) {
+                        if (sub == 0) dot0[rm][rn] = ult::quant::dp4a(wa[rn], xa[rm], dot0[rm][rn]);
+                        else          dot1[rm][rn] = ult::quant::dp4a(wa[rn], xa[rm], dot1[rm][rn]);
+                    }
+            }
+        }
+        const float4 wsc0 = *reinterpret_cast<const float4*>(&sb.wsc[2 * q + 0][n0]);
+        const float4 wsc1 = *reinterpret_cast<const float4*>(&sb.wsc[2 * q + 1][n0]);
+        const float4 xdv  = *reinterpret_cast<const float4*>(&sa.xd[q][m0]);
+        const float wsc0a[4] = {wsc0.x, wsc0.y, wsc0.z, wsc0.w};
+        const float wsc1a[4] = {wsc1.x, wsc1.y, wsc1.z, wsc1.w};
+        const float xda[4]   = {xdv.x, xdv.y, xdv.z, xdv.w};
+#pragma unroll
+        for (int rm = 0; rm < 4; ++rm)
+#pragma unroll
+            for (int rn = 0; rn < 4; ++rn) {
+                const float df0 = ult::quant::q4k_i32_to_f32_magic(dot0[rm][rn]);
+                const float df1 = ult::quant::q4k_i32_to_f32_magic(dot1[rm][rn]);
+                const float s = fmaf(wsc1a[rn], df1, wsc0a[rn] * df0);
+                acc[rm][rn] = fmaf(xda[rm], s, acc[rm][rn]);
+            }
+    }
+}
+
+template <int BM, int BN>
+__device__ __forceinline__ void dp4a_store_tile_bf16(
+    const float (&acc)[4][4],
+    uint16_t* __restrict__ out,
+    int row_base, int col_base, int M, int N
+) {
+    const bool full = (row_base + 3 < M) && (col_base + 3 < N) &&
+                      ((reinterpret_cast<uintptr_t>(out) & 7u) == 0u) && ((N & 3) == 0);
+    if (full) {
+        uint16_t* dummy = nullptr; (void)dummy;
+#pragma unroll
+        for (int rm = 0; rm < 4; ++rm) {
+            const int64_t off = static_cast<int64_t>(row_base + rm) * N + col_base;
+            uint32_t p01 = static_cast<uint32_t>(ult::f32_to_bf16(acc[rm][0])) |
+                           (static_cast<uint32_t>(ult::f32_to_bf16(acc[rm][1])) << 16);
+            uint32_t p23 = static_cast<uint32_t>(ult::f32_to_bf16(acc[rm][2])) |
+                           (static_cast<uint32_t>(ult::f32_to_bf16(acc[rm][3])) << 16);
+            *reinterpret_cast<uint2*>(out + off) = make_uint2(p01, p23);
+        }
+        return;
+    }
+#pragma unroll
+    for (int rm = 0; rm < 4; ++rm) {
+        const int r = row_base + rm;
+        if (r < M) {
+            uint16_t* rowp = out + static_cast<int64_t>(r) * N;
+#pragma unroll
+            for (int rn = 0; rn < 4; ++rn) {
+                const int col = col_base + rn;
+                if (col < N) rowp[col] = ult::f32_to_bf16(acc[rm][rn]);
+            }
+        }
+    }
+}
+
+template <int BM, int BN, int NTHREADS>
+__global__ __launch_bounds__(NTHREADS) void prefill_dp4a_q4k_kernel(
     const BlockQ8_1* __restrict__ activations,
     const BlockQ4_K* __restrict__ weights,
     uint16_t*        __restrict__ out_bf16,
     int M, int N, int K
 ) {
-    __shared__ __align__(16) BlockQ8_1 sm_a[kDp4aBM][8];
-    __shared__ __align__(16) BlockQ4_K sm_b[kDp4aBN];
-    const int tid     = static_cast<int>(threadIdx.x);
-    const int m_loc   = tid >> 3;
-    const int n_group = tid & 7;
-    const int bm_base = static_cast<int>(blockIdx.y) * kDp4aBM;
-    const int n_base  = static_cast<int>(blockIdx.x) * kDp4aBN;
+    static_assert(BM / 4 == (BM / 32) * 8 && BN / 4 == (BN / 16) * 4, "tile shape");
+    static_assert(NTHREADS == (BM / 4) * (BN / 4), "thread count");
+    __shared__ Dp4aSmemA<BM>    sa;
+    __shared__ Dp4aSmemBQ4k<BN> sb;
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int bm_base  = static_cast<int>(blockIdx.x) * BM;
+    const int bn_base  = static_cast<int>(blockIdx.y) * BN;
     const int n_blocks = K >> 8;
     const int n_q8     = K >> 5;
-    const int gm       = bm_base + m_loc;
-    const int n0       = n_group * 4;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const bool full_m  = (bm_base + BM <= M);
+    const bool full_n  = (bn_base + BN <= N);
+    int m0, n0;
+    dp4a_thread_coords<BM, BN>(tid, m0, n0);
+    float acc[4][4];
+#pragma unroll
+    for (int rm = 0; rm < 4; ++rm)
+#pragma unroll
+        for (int rn = 0; rn < 4; ++rn) acc[rm][rn] = 0.0f;
 
     for (int b = 0; b < n_blocks; ++b) {
-        dp4a_stage_a_superblock(sm_a, activations, bm_base, b, M, n_q8, tid);
-        dp4a_stage_q4k_superblock(sm_b, weights, n_base, N, n_blocks, b, tid);
+        dp4a_stage_a_sb<BM, NTHREADS>(sa, activations, bm_base, b, M, n_q8, tid, full_m);
+        dp4a_stage_b_q4k_sb<BN, NTHREADS>(sb, weights, bn_base, b, N, n_blocks, tid, full_n);
         __syncthreads();
-        if (gm < M) {
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int nl = n0 + j;
-                if (n_base + nl < N) acc[j] += dp4a_q4k_block_smem(sm_a[m_loc], sm_b[nl]);
-            }
-        }
+        dp4a_compute_q4k_sb<BM, BN>(sa, sb, acc, m0, n0);
         __syncthreads();
     }
-    if (gm < M) {
-        uint16_t* row_out = out_bf16 + static_cast<int64_t>(gm) * N + n_base;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int nl = n0 + j;
-            if (n_base + nl < N) row_out[nl] = ult::f32_to_bf16(acc[j]);
-        }
-    }
+    dp4a_store_tile_bf16<BM, BN>(acc, out_bf16, bm_base + m0, bn_base + n0, M, N);
 }
 
-__global__ __launch_bounds__(kDp4aThreads, 4) void prefill_dp4a_q6k_soa_kernel(
+template <int BM, int BN, int NTHREADS>
+__global__ __launch_bounds__(NTHREADS) void prefill_dp4a_q6k_soa_kernel(
     const BlockQ8_1* __restrict__ activations,
     const uint8_t*   __restrict__ weights_soa,
     uint16_t*        __restrict__ out_bf16,
     int M, int N, int K, size_t row_stride
 ) {
-    __shared__ __align__(16) BlockQ8_1 sm_a[kDp4aBM][8];
-    __shared__ __align__(16) uint4 sm_ql[kDp4aBN][8];
-    __shared__ __align__(16) uint4 sm_qh[kDp4aBN][4];
-    __shared__ __align__(16) uint4 sm_sc[kDp4aBN];
-    __shared__ uint16_t sm_d[kDp4aBN];
-    const int tid     = static_cast<int>(threadIdx.x);
-    const int m_loc   = tid >> 3;
-    const int n_group = tid & 7;
-    const int bm_base = static_cast<int>(blockIdx.y) * kDp4aBM;
-    const int n_base  = static_cast<int>(blockIdx.x) * kDp4aBN;
+    __shared__ Dp4aSmemA<BM>    sa;
+    __shared__ Dp4aSmemBQ6k<BN> sb;
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int bm_base  = static_cast<int>(blockIdx.x) * BM;
+    const int bn_base  = static_cast<int>(blockIdx.y) * BN;
     const int n_blocks = K >> 8;
     const int n_q8     = K >> 5;
-    const int gm       = bm_base + m_loc;
-    const int n0       = n_group * 4;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const bool full_m  = (bm_base + BM <= M);
+    const bool full_n  = (bn_base + BN <= N);
+    int m0, n0;
+    dp4a_thread_coords<BM, BN>(tid, m0, n0);
+    float acc[4][4];
+#pragma unroll
+    for (int rm = 0; rm < 4; ++rm)
+#pragma unroll
+        for (int rn = 0; rn < 4; ++rn) acc[rm][rn] = 0.0f;
 
     for (int b = 0; b < n_blocks; ++b) {
-        dp4a_stage_a_superblock(sm_a, activations, bm_base, b, M, n_q8, tid);
-        dp4a_stage_q6k_superblock(sm_ql, sm_qh, sm_sc, sm_d, weights_soa, row_stride,
-                                  n_base, N, n_blocks, b, tid);
+        dp4a_stage_a_sb<BM, NTHREADS>(sa, activations, bm_base, b, M, n_q8, tid, full_m);
+        dp4a_stage_b_q6k_sb<BN, NTHREADS>(sb, weights_soa, row_stride, bn_base, b, N, n_blocks, tid, full_n);
         __syncthreads();
-        if (gm < M) {
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int nl = n0 + j;
-                if (n_base + nl < N) {
-                    acc[j] += dp4a_q6k_block_smem(sm_a[m_loc], sm_ql[nl], sm_qh[nl], sm_sc[nl], sm_d[nl]);
-                }
-            }
-        }
+        dp4a_compute_q6k_sb<BM, BN>(sa, sb, acc, m0, n0);
         __syncthreads();
     }
-    if (gm < M) {
-        uint16_t* row_out = out_bf16 + static_cast<int64_t>(gm) * N + n_base;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int nl = n0 + j;
-            if (n_base + nl < N) row_out[nl] = ult::f32_to_bf16(acc[j]);
-        }
-    }
+    dp4a_store_tile_bf16<BM, BN>(acc, out_bf16, bm_base + m0, bn_base + n0, M, N);
 }
 
-__global__ __launch_bounds__(kDp4aThreads, 4) void prefill_dp4a_q4k_swiglu_q8_1_kernel(
+template <int BM, int BN, int NTHREADS>
+__global__ __launch_bounds__(NTHREADS, 2)
+void prefill_dp4a_q4k_swiglu_q8_1_kernel(
     const BlockQ8_1* __restrict__ activations,
     const BlockQ4_K* __restrict__ w_gate,
     const BlockQ4_K* __restrict__ w_up,
     BlockQ8_1*       __restrict__ out_q8,
     int M, int I, int K
 ) {
-    __shared__ __align__(16) BlockQ8_1 sm_a[kDp4aBM][8];
-    __shared__ __align__(16) BlockQ4_K sm_bg[kDp4aBN];
-    __shared__ __align__(16) BlockQ4_K sm_bu[kDp4aBN];
-    __shared__ float sm_out[kDp4aBM][kDp4aBN];
-    const int tid     = static_cast<int>(threadIdx.x);
-    const int m_loc   = tid >> 3;
-    const int n_group = tid & 7;
-    const int bm_base = static_cast<int>(blockIdx.y) * kDp4aBM;
-    const int i_base  = static_cast<int>(blockIdx.x) * kDp4aBN;
+    __shared__ Dp4aSmemA<BM>    sa;
+    __shared__ Dp4aSmemBQ4k<BN> sb;
+    __shared__ __align__(16) float sm_out[BM * BN];
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int bm_base  = static_cast<int>(blockIdx.x) * BM;
+    const int i_base   = static_cast<int>(blockIdx.y) * BN;
     const int n_blocks = K >> 8;
     const int n_q8     = K >> 5;
-    const int gm       = bm_base + m_loc;
-    const int n0       = n_group * 4;
-    float g_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float u_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-    for (int b = 0; b < n_blocks; ++b) {
-        dp4a_stage_a_superblock(sm_a, activations, bm_base, b, M, n_q8, tid);
-        dp4a_stage_q4k_superblock(sm_bg, w_gate, i_base, I, n_blocks, b, tid);
-        dp4a_stage_q4k_superblock(sm_bu, w_up,   i_base, I, n_blocks, b, tid);
-        __syncthreads();
-        if (gm < M) {
+    const bool full_m  = (bm_base + BM <= M);
+    const bool full_n  = (i_base + BN <= I);
+    int m0, n0;
+    dp4a_thread_coords<BM, BN>(tid, m0, n0);
+    float acc[4][4];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int nl = n0 + j;
-                if (i_base + nl < I) {
-                    g_acc[j] += dp4a_q4k_block_smem(sm_a[m_loc], sm_bg[nl]);
-                    u_acc[j] += dp4a_q4k_block_smem(sm_a[m_loc], sm_bu[nl]);
-                }
-            }
-        }
+    for (int rm = 0; rm < 4; ++rm)
+#pragma unroll
+        for (int rn = 0; rn < 4; ++rn) acc[rm][rn] = 0.0f;
+
+    /* Pass 1: gate GEMM -> sm_out. */
+    for (int b = 0; b < n_blocks; ++b) {
+        dp4a_stage_a_sb<BM, NTHREADS>(sa, activations, bm_base, b, M, n_q8, tid, full_m);
+        dp4a_stage_b_q4k_sb<BN, NTHREADS>(sb, w_gate, i_base, b, I, n_blocks, tid, full_n);
+        __syncthreads();
+        dp4a_compute_q4k_sb<BM, BN>(sa, sb, acc, m0, n0);
         __syncthreads();
     }
-
-    if (gm < M) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int nl = n0 + j;
-            sm_out[m_loc][nl] = (i_base + nl < I)
-                ? (ult::silu_exact(g_acc[j]) * u_acc[j]) : 0.0f;
+    for (int rm = 0; rm < 4; ++rm)
+#pragma unroll
+        for (int rn = 0; rn < 4; ++rn) {
+            sm_out[(m0 + rm) * BN + (n0 + rn)] = acc[rm][rn];
+            acc[rm][rn] = 0.0f;
         }
-    } else {
+
+    /* Pass 2: up GEMM, then combine silu(gate) * up. */
+    for (int b = 0; b < n_blocks; ++b) {
+        dp4a_stage_a_sb<BM, NTHREADS>(sa, activations, bm_base, b, M, n_q8, tid, full_m);
+        dp4a_stage_b_q4k_sb<BN, NTHREADS>(sb, w_up, i_base, b, I, n_blocks, tid, full_n);
+        __syncthreads();
+        dp4a_compute_q4k_sb<BM, BN>(sa, sb, acc, m0, n0);
+        __syncthreads();
+    }
+    const int row_base = bm_base + m0;
+    const int col_base = i_base + n0;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) sm_out[m_loc][n0 + j] = 0.0f;
+    for (int rm = 0; rm < 4; ++rm) {
+        const int r = m0 + rm;
+        const int gr = row_base + rm;
+#pragma unroll
+        for (int rn = 0; rn < 4; ++rn) {
+            const int c = n0 + rn;
+            const int gc = col_base + rn;
+            const float g = sm_out[r * BN + c];
+            sm_out[r * BN + c] = (gr < M && gc < I)
+                ? (ult::silu_exact(g) * acc[rm][rn]) : 0.0f;
+        }
     }
     __syncthreads();
 
     const int warp_id = tid >> 5;
     const int lane    = tid & 31;
+    constexpr int kNWarps = NTHREADS / 32;
+    constexpr int kSubBlocks = BN / 32;
     const int n_i_blk = I >> 5;
-    for (int r = warp_id; r < kDp4aBM; r += 4) {
+    for (int task = warp_id; task < BM * kSubBlocks; task += kNWarps) {
+        const int r  = task / kSubBlocks;
+        const int sb2 = task - r * kSubBlocks;
         const int row = bm_base + r;
-        if (row < M) {
-            const float val = sm_out[r][lane];
-            BlockQ8_1* dst = out_q8 + static_cast<int64_t>(row) * n_i_blk + static_cast<int>(blockIdx.x);
+        const int i_blk = (i_base >> 5) + sb2;
+        if (row < M && i_base + sb2 * 32 < I) {
+            const float val = sm_out[r * BN + sb2 * 32 + lane];
+            BlockQ8_1* dst = out_q8 + static_cast<int64_t>(row) * n_i_blk + i_blk;
             ult::quant::warp_quantize_q8_1(val, lane, dst);
         }
     }
 }
 
-__global__ __launch_bounds__(kDp4aThreads, 4) void prefill_dp4a_q4k_qkv_gate_kernel(
+template <int BM, int BN, int NTHREADS>
+__global__ __launch_bounds__(NTHREADS) void prefill_dp4a_q4k_qkv_gate_kernel(
     const BlockQ8_1* __restrict__ activations,
     const BlockQ4_K* __restrict__ wq,
     const BlockQ4_K* __restrict__ wk,
@@ -5182,13 +5452,12 @@ __global__ __launch_bounds__(kDp4aThreads, 4) void prefill_dp4a_q4k_qkv_gate_ker
     uint16_t*        __restrict__ out_gate_opt,
     int M, int dim_q, int dim_kv, int dim_gate, int K
 ) {
-    __shared__ __align__(16) BlockQ8_1 sm_a[kDp4aBM][8];
-    __shared__ __align__(16) BlockQ4_K sm_b[kDp4aBN];
-
-    const int tq = (dim_q + kDp4aBN - 1) / kDp4aBN;
-    const int tk = (dim_kv + kDp4aBN - 1) / kDp4aBN;
+    __shared__ Dp4aSmemA<BM>    sa;
+    __shared__ Dp4aSmemBQ4k<BN> sb;
+    const int tq = (dim_q + BN - 1) / BN;
+    const int tk = (dim_kv + BN - 1) / BN;
     const int tv = (wv_opt != nullptr) ? tk : 0;
-    const int bx = static_cast<int>(blockIdx.x);
+    const int bx = static_cast<int>(blockIdx.y);
     const BlockQ4_K* seg_w = wq;
     uint16_t*        seg_o = out_q;
     int seg_N = dim_q;
@@ -5203,38 +5472,29 @@ __global__ __launch_bounds__(kDp4aThreads, 4) void prefill_dp4a_q4k_qkv_gate_ker
         seg_w = wgate_opt; seg_o = out_gate_opt; seg_N = dim_gate; tile = bx - tq - tk - tv;
     }
 
-    const int tid     = static_cast<int>(threadIdx.x);
-    const int m_loc   = tid >> 3;
-    const int n_group = tid & 7;
-    const int bm_base = static_cast<int>(blockIdx.y) * kDp4aBM;
-    const int n_base  = tile * kDp4aBN;
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int bm_base  = static_cast<int>(blockIdx.x) * BM;
+    const int n_base   = tile * BN;
     const int n_blocks = K >> 8;
     const int n_q8     = K >> 5;
-    const int gm       = bm_base + m_loc;
-    const int n0       = n_group * 4;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const bool full_m  = (bm_base + BM <= M);
+    const bool full_n  = (n_base + BN <= seg_N);
+    int m0, n0;
+    dp4a_thread_coords<BM, BN>(tid, m0, n0);
+    float acc[4][4];
+#pragma unroll
+    for (int rm = 0; rm < 4; ++rm)
+#pragma unroll
+        for (int rn = 0; rn < 4; ++rn) acc[rm][rn] = 0.0f;
 
     for (int b = 0; b < n_blocks; ++b) {
-        dp4a_stage_a_superblock(sm_a, activations, bm_base, b, M, n_q8, tid);
-        dp4a_stage_q4k_superblock(sm_b, seg_w, n_base, seg_N, n_blocks, b, tid);
+        dp4a_stage_a_sb<BM, NTHREADS>(sa, activations, bm_base, b, M, n_q8, tid, full_m);
+        dp4a_stage_b_q4k_sb<BN, NTHREADS>(sb, seg_w, n_base, b, seg_N, n_blocks, tid, full_n);
         __syncthreads();
-        if (gm < M) {
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int nl = n0 + j;
-                if (n_base + nl < seg_N) acc[j] += dp4a_q4k_block_smem(sm_a[m_loc], sm_b[nl]);
-            }
-        }
+        dp4a_compute_q4k_sb<BM, BN>(sa, sb, acc, m0, n0);
         __syncthreads();
     }
-    if (gm < M) {
-        uint16_t* row_out = seg_o + static_cast<int64_t>(gm) * seg_N + n_base;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int nl = n0 + j;
-            if (n_base + nl < seg_N) row_out[nl] = ult::f32_to_bf16(acc[j]);
-        }
-    }
+    dp4a_store_tile_bf16<BM, BN>(acc, seg_o, bm_base + m0, n_base + n0, M, seg_N);
 }
 
 inline ult_status_t err_to_status(cudaError_t err) {
@@ -5379,10 +5639,11 @@ ULT_API ult_status_t ult_prefill_tc_q4k(
 #if !defined(__CUDA_ARCH__) || !ULT_HAS_AMPERE_MMA
     if (!ult::can_use_ampere_tc()) {
         const cudaStream_t st = static_cast<cudaStream_t>(stream);
-        const int64_t gx64 = (static_cast<int64_t>(N) + 31) / 32;
-        const int64_t gy64 = (static_cast<int64_t>(M) + 15) / 16;
-        if (gx64 <= 0 || gx64 > 65535 || !ult::quant::tc::grid_y_valid(gy64)) return ULT_ERR_INVALID_ARG;
-        ult::quant::tc::prefill_dp4a_q4k_kernel<<<dim3(static_cast<unsigned int>(gx64), static_cast<unsigned int>(gy64), 1u), 128u, 0, st>>>(
+        const int64_t mt = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(M), ult::quant::tc::kDp4aQ4kBM);
+        const int64_t nt = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(N), ult::quant::tc::kDp4aQ4kBN);
+        if (nt <= 0 || nt > 65535 || !ult::quant::tc::grid_y_valid(mt)) return ULT_ERR_INVALID_ARG;
+        ult::quant::tc::prefill_dp4a_q4k_kernel<ult::quant::tc::kDp4aQ4kBM, ult::quant::tc::kDp4aQ4kBN, ult::quant::tc::kDp4aQ4kThreads>
+            <<<dim3(static_cast<unsigned int>(mt), static_cast<unsigned int>(nt), 1u), ult::quant::tc::kDp4aQ4kThreads, 0, st>>>(
             activations, weights, out_bf16, M, N, K);
         return ult::quant::tc::err_to_status(cudaGetLastError());
     }
@@ -5454,10 +5715,11 @@ ULT_API ult_status_t ult_prefill_tc_q6k_soa(
         const cudaStream_t st = static_cast<cudaStream_t>(stream);
         const size_t row_stride = ult_quant_q6k_soa_row_stride(K);
         if (row_stride == 0) return ULT_ERR_INVALID_ARG;
-        const int64_t gx64 = (static_cast<int64_t>(N) + 31) / 32;
-        const int64_t gy64 = (static_cast<int64_t>(M) + 15) / 16;
-        if (gx64 <= 0 || gx64 > 65535 || !ult::quant::tc::grid_y_valid(gy64)) return ULT_ERR_INVALID_ARG;
-        ult::quant::tc::prefill_dp4a_q6k_soa_kernel<<<dim3(static_cast<unsigned int>(gx64), static_cast<unsigned int>(gy64), 1u), 128u, 0, st>>>(
+        const int64_t mt = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(M), ult::quant::tc::kDp4aQ6kBM);
+        const int64_t nt = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(N), ult::quant::tc::kDp4aQ6kBN);
+        if (nt <= 0 || nt > 65535 || !ult::quant::tc::grid_y_valid(mt)) return ULT_ERR_INVALID_ARG;
+        ult::quant::tc::prefill_dp4a_q6k_soa_kernel<ult::quant::tc::kDp4aQ6kBM, ult::quant::tc::kDp4aQ6kBN, ult::quant::tc::kDp4aQ6kThreads>
+            <<<dim3(static_cast<unsigned int>(mt), static_cast<unsigned int>(nt), 1u), ult::quant::tc::kDp4aQ6kThreads, 0, st>>>(
             activations, weights_soa, out_bf16, M, N, K, row_stride);
         return ult::quant::tc::err_to_status(cudaGetLastError());
     }
@@ -5654,10 +5916,11 @@ ULT_API ult_status_t ult_prefill_tc_q4k_swiglu_q8_1(
 #if !defined(__CUDA_ARCH__) || !ULT_HAS_AMPERE_MMA
     if (!ult::can_use_ampere_tc()) {
         const cudaStream_t st = static_cast<cudaStream_t>(stream);
-        const int64_t gx64 = static_cast<int64_t>(I) / 32;
-        const int64_t gy64 = (static_cast<int64_t>(M) + 15) / 16;
-        if (gx64 <= 0 || gx64 > 65535 || !ult::quant::tc::grid_y_valid(gy64)) return ULT_ERR_INVALID_ARG;
-        ult::quant::tc::prefill_dp4a_q4k_swiglu_q8_1_kernel<<<dim3(static_cast<unsigned int>(gx64), static_cast<unsigned int>(gy64), 1u), 128u, 0, st>>>(
+        const int64_t mt = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(M), ult::quant::tc::kDp4aSwiBM);
+        const int64_t nt = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(I), ult::quant::tc::kDp4aSwiBN);
+        if (nt <= 0 || nt > 65535 || !ult::quant::tc::grid_y_valid(mt)) return ULT_ERR_INVALID_ARG;
+        ult::quant::tc::prefill_dp4a_q4k_swiglu_q8_1_kernel<ult::quant::tc::kDp4aSwiBM, ult::quant::tc::kDp4aSwiBN, ult::quant::tc::kDp4aSwiThreads>
+            <<<dim3(static_cast<unsigned int>(mt), static_cast<unsigned int>(nt), 1u), ult::quant::tc::kDp4aSwiThreads, 0, st>>>(
             activations, w_gate, w_up, out_q8, M, I, K);
         return ult::quant::tc::err_to_status(cudaGetLastError());
     }
@@ -5796,14 +6059,15 @@ ULT_API ult_status_t ult_prefill_tc_q4k_qkv_gate(
 #if !defined(__CUDA_ARCH__) || !ULT_HAS_AMPERE_MMA
     if (!ult::can_use_ampere_tc()) {
         const cudaStream_t st = static_cast<cudaStream_t>(stream);
-        const int64_t tq64 = (static_cast<int64_t>(dim_q) + 31) / 32;
-        const int64_t tk64 = (static_cast<int64_t>(dim_kv) + 31) / 32;
+        const int64_t tq64 = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(dim_q), ult::quant::tc::kDp4aQkvBN);
+        const int64_t tk64 = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(dim_kv), ult::quant::tc::kDp4aQkvBN);
         const int64_t tv64 = wv_opt ? tk64 : 0;
-        const int64_t tg64 = wgate_opt ? ((static_cast<int64_t>(dim_gate) + 31) / 32) : 0;
-        const int64_t gx64 = tq64 + tk64 + tv64 + tg64;
-        const int64_t gy64 = (static_cast<int64_t>(M) + 15) / 16;
-        if (gx64 <= 0 || gx64 > 65535 || !ult::quant::tc::grid_y_valid(gy64)) return ULT_ERR_INVALID_ARG;
-        ult::quant::tc::prefill_dp4a_q4k_qkv_gate_kernel<<<dim3(static_cast<unsigned int>(gx64), static_cast<unsigned int>(gy64), 1u), 128u, 0, st>>>(
+        const int64_t tg64 = wgate_opt ? ult::quant::tc::ceil_div_i64(static_cast<int64_t>(dim_gate), ult::quant::tc::kDp4aQkvBN) : 0;
+        const int64_t nt = tq64 + tk64 + tv64 + tg64;
+        const int64_t mt = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(M), ult::quant::tc::kDp4aQkvBM);
+        if (nt <= 0 || nt > 65535 || !ult::quant::tc::grid_y_valid(mt)) return ULT_ERR_INVALID_ARG;
+        ult::quant::tc::prefill_dp4a_q4k_qkv_gate_kernel<ult::quant::tc::kDp4aQkvBM, ult::quant::tc::kDp4aQkvBN, ult::quant::tc::kDp4aQkvThreads>
+            <<<dim3(static_cast<unsigned int>(mt), static_cast<unsigned int>(nt), 1u), ult::quant::tc::kDp4aQkvThreads, 0, st>>>(
             activations, wq, wk, wv_opt, wgate_opt, out_q, out_k, out_v_opt, out_gate_opt,
             M, dim_q, dim_kv, dim_gate, K);
         return ult::quant::tc::err_to_status(cudaGetLastError());
