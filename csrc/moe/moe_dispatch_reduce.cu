@@ -78,8 +78,9 @@ __device__ __forceinline__ void warp_quantize_q8_1(float v, int lane, BlockQ8_1*
         *reinterpret_cast<uint32_t*>(dst->qs + lane) = packed;
     }
     if (lane == 0) {
-        dst->d_f16 = ult::f32_to_f16(d_sc);
-        dst->s_f16 = ult::f32_to_f16(d_sc * static_cast<float>(q_sum));
+        const uint32_t ds = static_cast<uint32_t>(ult::f32_to_f16(d_sc)) |
+                            (static_cast<uint32_t>(ult::f32_to_f16(d_sc * static_cast<float>(q_sum))) << 16);
+        *reinterpret_cast<uint32_t*>(&dst->d_f16) = ds;
     }
 }
 

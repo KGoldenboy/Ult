@@ -1,10 +1,15 @@
 #include "ult_driver_engine.hpp"
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
+#include <chrono>
 #include <cstdio>
 
 namespace ult::bin {
@@ -13,12 +18,21 @@ namespace {
 
 template <typename Fn>
 bool load_sym(void* dll, const char* name, Fn& out) {
+#ifdef _WIN32
     FARPROC p = GetProcAddress(static_cast<HMODULE>(dll), name);
     if (!p) {
         std::fprintf(stderr, "[DriverEngine] Missing nvcuda.dll symbol: %s\n", name);
         return false;
     }
     out = reinterpret_cast<Fn>(p);
+#else
+    void* p = dlsym(dll, name);
+    if (!p) {
+        std::fprintf(stderr, "[DriverEngine] Missing libcuda.so.1 symbol: %s\n", name);
+        return false;
+    }
+    out = reinterpret_cast<Fn>(p);
+#endif
     return true;
 }
 
@@ -34,7 +48,11 @@ void DriverEngine::cleanup() {
         ctx_ = nullptr;
     }
     if (dll_) {
+#ifdef _WIN32
         FreeLibrary(static_cast<HMODULE>(dll_));
+#else
+        dlclose(dll_);
+#endif
         dll_ = nullptr;
     }
     ready_ = false;
@@ -48,11 +66,19 @@ DriverEngine::~DriverEngine() {
 
 bool DriverEngine::init(int device_ordinal) {
     cleanup();
+#ifdef _WIN32
     dll_ = static_cast<void*>(LoadLibraryA("nvcuda.dll"));
     if (!dll_) {
         std::fprintf(stderr, "[DriverEngine] Failed to load nvcuda.dll\n");
         return false;
     }
+#else
+    dll_ = dlopen("libcuda.so.1", RTLD_LAZY);
+    if (!dll_) {
+        std::fprintf(stderr, "[DriverEngine] Failed to load libcuda.so.1\n");
+        return false;
+    }
+#endif
 
     bool ok = true;
     ok = ok && load_sym(dll_, "cuInit",                      cuInit_);
@@ -112,6 +138,7 @@ bool DriverEngine::load_embedded_cubin(const void* image, size_t image_size, dou
         cuModuleUnload_(mod_);
         mod_ = nullptr;
     }
+#ifdef _WIN32
     LARGE_INTEGER freq{}, t0{}, t1{};
     const bool have_qpc = (QueryPerformanceFrequency(&freq) != 0) && (freq.QuadPart > 0);
     if (have_qpc) QueryPerformanceCounter(&t0);
@@ -122,6 +149,14 @@ bool DriverEngine::load_embedded_cubin(const void* image, size_t image_size, dou
             ? (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1.0e6 / static_cast<double>(freq.QuadPart))
             : 0.0;
     }
+#else
+    const auto t0 = std::chrono::steady_clock::now();
+    const CUresult r = cuModuleLoadDataEx_(&mod_, image, 0, nullptr, nullptr);
+    const auto t1 = std::chrono::steady_clock::now();
+    if (out_load_us) {
+        *out_load_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }
+#endif
     if (r != kCudaSuccess) {
         std::fprintf(stderr, "[DriverEngine] cuModuleLoadDataEx failed (CUresult=%d)\n", r);
         mod_ = nullptr;

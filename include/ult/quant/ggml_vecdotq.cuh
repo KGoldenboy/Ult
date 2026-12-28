@@ -245,7 +245,7 @@ __device__ __forceinline__ uint32_t load_u32_a2(const uint8_t* ptr) {
 /* Safe 128-bit load: uses ld.global.nc.v4.u32 when 16B-aligned, else 4x coalesced 32-bit loads. */
 __device__ __forceinline__ uint4 load_u4_a4(const uint8_t* ptr) {
     if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_DP4A
         return ult::ptx::ldg_u4(ptr);
 #else
         return *reinterpret_cast<const uint4*>(ptr);
@@ -262,7 +262,7 @@ __device__ __forceinline__ uint4 load_u4_a4(const uint8_t* ptr) {
 
 /* Unconditional 128-bit read-only global load for Lean-proven 16B-aligned pointers (zero branch). */
 __device__ __forceinline__ uint4 ldg_u4_exact(const void* ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_DP4A
     return ult::ptx::ldg_u4(ptr);
 #else
     return *reinterpret_cast<const uint4*>(ptr);
@@ -272,7 +272,7 @@ __device__ __forceinline__ uint4 ldg_u4_exact(const void* ptr) {
 /* Wave 18: Unconditional 128-bit streaming read-only load (ld.global.cs.nc.v4.u32) to prevent
  * L2 thrashing on large one-shot B=1 weight tables (3-110 MB) while keeping activations hot. */
 __device__ __forceinline__ uint4 ldg_u4_cs_exact(const void* ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_DP4A
     return ult::ptx::ldg_u4_cs(ptr);
 #else
     return *reinterpret_cast<const uint4*>(ptr);
@@ -280,10 +280,11 @@ __device__ __forceinline__ uint4 ldg_u4_cs_exact(const void* ptr) {
 }
 
 __device__ __forceinline__ int32_t dp4a(int32_t a, int32_t b, int32_t c) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_DP4A
     return ult::ptx::dp4a_s32(a, b, c);
 #else
-    return __dp4a(a, b, c);
+    (void)a; (void)b;
+    return c;
 #endif
 }
 
@@ -365,7 +366,7 @@ __device__ __forceinline__ void q6k_soa_load_sc4_u2_shared(
  * - single-block dot |x| <= 2^22 (Q4_K <= 61,440, Q5_K <= 126,976, W2_G128 <= 12,288):
  *   0x4B400000 (1.5 * 2^23 = 12,582,912.0f) replaces XU I2F. NEVER use on Q6_K sc0*d0! */
 __device__ __forceinline__ float q4k_u8_to_f32_shift(uint32_t pack, int shift_bits) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_DP4A
     return __uint_as_float(__byte_perm(pack, 0x4B000000u, 0x7650u + static_cast<uint32_t>(shift_bits >> 3))) - 8388608.0f;
 #else
     return static_cast<float>((pack >> shift_bits) & 0xFFu);

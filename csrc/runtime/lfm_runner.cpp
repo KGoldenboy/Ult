@@ -15,6 +15,13 @@
 #include <vector>
 
 #include "ult/core/ult_math.cuh"
+#include "ult/core/ult_platform.h"
+#if !defined(__CUDACC__)
+/* Host C++20 translation unit: skip device-only PTX shim definitions (ABI declarations only). */
+#ifndef ULT_CORE_ULT_PTX_CUH
+#define ULT_CORE_ULT_PTX_CUH
+#endif
+#endif
 #include "ult/quant/ggml_vecdotq.cuh"
 #include "ult/quant/prefill_tc_kquants.cuh"
 #include "ult/quant/q8_1.cuh"
@@ -226,6 +233,8 @@ void* LfmRunner::upload_tensor(const std::string& name, GgmlType* out_type, bool
 bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_type) {
     cleanup();
     const auto t0 = std::chrono::steady_clock::now();
+    const ult::DeviceCaps& caps = ult::query_device_caps();
+    has_ampere_tc_ = caps.has_ampere_tc();
     max_ctx_ = max_ctx;
     kv_type_ = kv_type;
 
@@ -285,7 +294,16 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_t
     layers_.resize(static_cast<size_t>(cfg_.n_layers));
     const int H = cfg_.n_embd;
     const int L = cfg_.conv_l_cache;
-    prefill_chunk_cap_ = std::max(1, std::min(kPrefillChunk, max_ctx_));
+    int chunk_limit = kPrefillChunk;
+    {
+        size_t free_b = 0, total_b = 0;
+        const bool have_mem = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
+        const bool low_vram = have_mem && total_b <= (8ull << 30);
+        if (!caps.has_ampere_tc() || caps.max_smem_per_block_optin <= 49152 || low_vram) {
+            chunk_limit = 512;
+        }
+    }
+    prefill_chunk_cap_ = std::max(1, std::min(chunk_limit, max_ctx_));
     int max_n_kv = 0;
     bool all_q4k_gu = ((cfg_.n_ff & 31) == 0) && ((H & 255) == 0);
 
@@ -582,8 +600,10 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_t
     d_xq8_64_       = static_cast<BlockQ8_1*>(alloc_zero(pc_sz * static_cast<size_t>((H + 31) / 32) * sizeof(BlockQ8_1)));
     d_ff_q8_64_     = static_cast<BlockQ8_1*>(alloc_zero(pc_sz * static_cast<size_t>((cfg_.n_ff + 31) / 32) * sizeof(BlockQ8_1)));
     d_toks_prefill_ = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(max_ctx_) * sizeof(int32_t)));
-    d_sk_partial_   = static_cast<float*>(alloc_zero(32u * 128u * 128u * sizeof(float)));
-    d_sk_flags_     = static_cast<uint32_t*>(alloc_zero(32u * sizeof(uint32_t)));
+    if (has_ampere_tc_) {
+        d_sk_partial_   = static_cast<float*>(alloc_zero(32u * 128u * 128u * sizeof(float)));
+        d_sk_flags_     = static_cast<uint32_t*>(alloc_zero(32u * sizeof(uint32_t)));
+    }
 
     if (!d_x_ || !d_tmp_ || !d_q_ || !d_k_ || !d_v_ || !d_gate_ || !d_ff_ || !d_logits_ ||
         !d_xq8_ || !d_ff_q8_ || !d_attn_acc_ || !d_attn_m_ || !d_attn_l_ || !d_pos_ || !d_tok_in_ ||
@@ -593,7 +613,8 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_t
         !d_xq8_4_ || !d_ff_q8_4_ || !d_toks4_ || !d_arg4_ ||
         !d_lm_pv8_ || !d_lm_pi8_ || !d_attn_acc4_ || !d_attn_m4_ || !d_attn_l4_ || !d_tree_meta_ || !d_commit_meta_ ||
         !d_x64_ || !d_tmp64_ || !d_q64_ || !d_k64_ || !d_v64_ || !d_gate64_ || !d_ff64_ ||
-        !d_xq8_64_ || !d_ff_q8_64_ || !d_toks_prefill_ || !d_sk_partial_ || !d_sk_flags_) {
+        !d_xq8_64_ || !d_ff_q8_64_ || !d_toks_prefill_ ||
+        (has_ampere_tc_ && (!d_sk_partial_ || !d_sk_flags_))) {
         std::fprintf(stderr, "[LfmRunner] OOM allocating scratch buffers\n");
         return false;
     }
@@ -1410,7 +1431,7 @@ int32_t LfmRunner::prefill_token_by_token(const std::vector<int32_t>& prompt_ids
 bool LfmRunner::launch_tc_gemm(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int M, int N, int K) {
     if (M >= 8) {
         if (t == GgmlType::Q4_K) {
-            if (d_sk_partial_ && d_sk_flags_ && M >= 128 && N >= 128 && K >= 1024) {
+            if (has_ampere_tc_ && d_sk_partial_ && d_sk_flags_ && M >= 128 && N >= 128 && K >= 1024) {
                 const int64_t t128 = static_cast<int64_t>((N + 127) / 128) * static_cast<int64_t>((M + 127) / 128);
                 if (t128 >= 112) {
                     return ult_prefill_tc_q4k_sk(x_q8, static_cast<const BlockQ4_K*>(w), out,
@@ -1420,7 +1441,7 @@ bool LfmRunner::launch_tc_gemm(const void* w, GgmlType t, const BlockQ8_1* x_q8,
             return ult_prefill_tc_q4k(x_q8, static_cast<const BlockQ4_K*>(w), out, M, N, K, stream_) == ULT_OK;
         }
         if (t == GgmlType::Q6_K) {
-            if (d_sk_partial_ && d_sk_flags_ && M >= 128 && N >= 128 && K >= 2048) {
+            if (has_ampere_tc_ && d_sk_partial_ && d_sk_flags_ && M >= 128 && N >= 128 && K >= 2048) {
                 const int64_t t128 = static_cast<int64_t>((N + 127) / 128) * static_cast<int64_t>((M + 127) / 128);
                 if (t128 >= 112) {
                     return ult_prefill_tc_q6k_soa_sk(x_q8, static_cast<const uint8_t*>(w), out,
@@ -1484,7 +1505,7 @@ bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, b
                                           (!lw.wgate || lw.wgate_t == GgmlType::Q4_K) && (H & 255) == 0);
             if (can_fuse_qkv_tc) {
                 const bool v_is_q4k = (lw.wv_t == GgmlType::Q4_K);
-                if (((d_sk_partial_ && d_sk_flags_)
+                if (((has_ampere_tc_ && d_sk_partial_ && d_sk_flags_)
                         ? ult_prefill_tc_q4k_qkv_gate_sk(
                               d_xq8_64_,
                               static_cast<const BlockQ4_K*>(lw.wq),
@@ -1596,7 +1617,7 @@ bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, b
         }
 
         if (M >= 8 && lw.fg_t == GgmlType::Q4_K && lw.fu_t == GgmlType::Q4_K && (I & 31) == 0 && (H & 255) == 0) {
-            const ult_status_t sw_st = (d_sk_partial_ && d_sk_flags_)
+            const ult_status_t sw_st = (has_ampere_tc_ && d_sk_partial_ && d_sk_flags_)
                 ? ult_prefill_tc_q4k_swiglu_q8_1_sk(d_xq8_64_,
                                                     static_cast<const BlockQ4_K*>(lw.ffn_gate),
                                                     static_cast<const BlockQ4_K*>(lw.ffn_up),
@@ -1692,7 +1713,7 @@ bool LfmRunner::record_tree_verify_ops(int M) {
             const bool can_fuse_qkv = (H <= 2048 && lw.wq_t == GgmlType::Q4_K && lw.wk_t == GgmlType::Q4_K &&
                                        (lw.wv_t == GgmlType::Q4_K || lw.wv_t == GgmlType::Q6_K) &&
                                        (!lw.wgate || lw.wgate_t == GgmlType::Q4_K));
-            if (can_fuse_qkv) {
+            if (can_fuse_qkv && (M <= 8 || has_ampere_tc_)) {
                 if (M > 8) {
                     ops::launch_fused_qkv_gate_gemv_m16(
                         static_cast<const BlockQ4_K*>(lw.wq),

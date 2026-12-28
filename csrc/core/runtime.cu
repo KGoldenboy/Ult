@@ -5,11 +5,60 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 #include <cuda_runtime.h>
 
+#include "ult/core/ult_platform.h"
 #include "ult/core/ult_math.cuh"
 #include "ult/core/ult_ptx.cuh"
+
+namespace ult {
+
+const DeviceCaps& query_device_caps(int device) {
+    constexpr int kMaxDevices = 64;
+    struct CacheEntry {
+        std::once_flag once;
+        DeviceCaps     caps;
+    };
+    static CacheEntry cache[kMaxDevices];
+    static const DeviceCaps kFallback{};
+
+    if (device < 0 || device >= kMaxDevices) {
+        return kFallback;
+    }
+    CacheEntry& entry = cache[device];
+    std::call_once(entry.once, [&entry, device]() {
+        DeviceCaps& caps = entry.caps;
+        int major = 0, minor = 0, sms = 0, l2 = 0, smem = 0, smem_optin = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess) {
+            caps.cc_major = major;
+        }
+        if (cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess) {
+            caps.cc_minor = minor;
+        }
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess) {
+            caps.num_sms = sms;
+        }
+        if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) == cudaSuccess) {
+            caps.l2_bytes = l2;
+        }
+        if (cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlock, device) == cudaSuccess) {
+            caps.max_smem_per_block = smem;
+        }
+        if (cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess) {
+            caps.max_smem_per_block_optin = smem_optin;
+        } else {
+            caps.max_smem_per_block_optin = caps.max_smem_per_block;
+        }
+        if (caps.max_smem_per_block_optin < caps.max_smem_per_block) {
+            caps.max_smem_per_block_optin = caps.max_smem_per_block;
+        }
+    });
+    return entry.caps;
+}
+
+} /* namespace ult */
 
 namespace ult::detail {
 
@@ -161,6 +210,11 @@ ult_status_t l2_pin_window(
     if (cudaGetDevice(&dev) != cudaSuccess) {
         return ULT_ERR_CUDA;
     }
+    /* Persisting L2 access policy windows require sm_70+ (Pascal sm_61 has none). */
+    const ult::DeviceCaps& caps = ult::query_device_caps(dev);
+    if (caps.cc_major < 7) {
+        return ULT_ERR_UNSUPPORTED;
+    }
     int max_persist = 0;
     int max_window  = 0;
     if (cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev) != cudaSuccess ||
@@ -193,6 +247,13 @@ ult_status_t l2_pin_window(
 }
 
 ult_status_t l2_reset_window(void* stream) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        return ULT_ERR_CUDA;
+    }
+    if (ult::query_device_caps(dev).cc_major < 7) {
+        return ULT_OK;
+    }
     cudaStreamAttrValue attr{};
     attr.accessPolicyWindow.base_ptr  = nullptr;
     attr.accessPolicyWindow.num_bytes = 0u;

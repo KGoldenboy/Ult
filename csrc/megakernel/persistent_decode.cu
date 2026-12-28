@@ -85,9 +85,7 @@ __device__ __forceinline__ void grid_barrier_sense(
     __syncthreads();
     my_sense ^= 1u;
     if (tid == 0u) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        /* acq_rel ensures the last arriver observes ALL prior CTA writes before resetting
-         * arrived_count and releasing sense, establishing transitive GPU-scope happens-before. */
+        /* Wave 1 shims: scoped atomics on sm_70+, __threadfence/atomic fallback on sm_61. */
         const uint32_t old = ult::ptx::atom_add_acq_rel_gpu_u32(d_state + 0, 1u);
         if (old == (num_blocks - 1u)) {
             d_state[0] = 0u;
@@ -96,19 +94,6 @@ __device__ __forceinline__ void grid_barrier_sense(
             while (ult::ptx::ld_acquire_gpu_u32(d_state + 1) != my_sense) {
             }
         }
-#else
-        __threadfence();
-        const uint32_t old = atomicAdd(d_state + 0, 1u);
-        if (old == (num_blocks - 1u)) {
-            d_state[0] = 0u;
-            __threadfence();
-            atomicExch(d_state + 1, my_sense);
-        } else {
-            while (atomicAdd(d_state + 1, 0u) != my_sense) {
-            }
-            __threadfence();
-        }
-#endif
     }
     __syncthreads();
 }
@@ -295,24 +280,15 @@ __device__ __forceinline__ void exec_w4a16_gemv_v2(
         float acc = 0.0f;
         uint32_t g = lane_id;
         for (; g + 32u < num_groups; g += 64u) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             const uint4 p0 = ult::ptx::ldg_u4(row_q4_v4 + g);
             const uint4 p1 = ult::ptx::ldg_u4(row_q4_v4 + g + 32u);
-#else
-            const uint4 p0 = row_q4_v4[g];
-            const uint4 p1 = row_q4_v4[g + 32u];
-#endif
             const float s0 = ult::bf16_to_f32(__ldg(row_scales + g));
             const float s1 = ult::bf16_to_f32(__ldg(row_scales + g + 32u));
             acc = fmaf(dot_w4_group32_lop3(p0, s_act_h2, x_bf16, g,       use_act_cache), s0, acc);
             acc = fmaf(dot_w4_group32_lop3(p1, s_act_h2, x_bf16, g + 32u, use_act_cache), s1, acc);
         }
         for (; g < num_groups; g += 32u) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             const uint4 p0 = ult::ptx::ldg_u4(row_q4_v4 + g);
-#else
-            const uint4 p0 = row_q4_v4[g];
-#endif
             const float s0 = ult::bf16_to_f32(__ldg(row_scales + g));
             acc = fmaf(dot_w4_group32_lop3(p0, s_act_h2, x_bf16, g, use_act_cache), s0, acc);
         }
@@ -391,13 +367,8 @@ __device__ __forceinline__ void exec_swiglu_mlp_v2(
         float gate_acc = 0.0f;
         float up_acc   = 0.0f;
         for (uint32_t g = lane_id; g < num_groups; g += 32u) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             const uint4 gv = ult::ptx::ldg_u4(gate_v4 + g);
             const uint4 uv = ult::ptx::ldg_u4(up_v4 + g);
-#else
-            const uint4 gv = gate_v4[g];
-            const uint4 uv = up_v4[g];
-#endif
             const float g_dot = dot_w4_group32_lop3(gv, s_act_h2, x_bf16, g, use_act_cache);
             const float u_dot = dot_w4_group32_lop3(uv, s_act_h2, x_bf16, g, use_act_cache);
             gate_acc = fmaf(g_dot, ult::bf16_to_f32(__ldg(gate_scales + g)), gate_acc);
@@ -654,14 +625,14 @@ __device__ __forceinline__ void prefetch_bytes_async_v1(
     const uint32_t num_vec16 = num_bytes >> 4;
     for (uint32_t v = tid; v < num_vec16; v += kBlockThreads) {
         const size_t byte_off = static_cast<size_t>(v) << 4;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_CP_ASYNC
         ult::ptx::cp_async_cg_16_l2_256(smem_dst + byte_off, gmem_src + byte_off);
 #else
         *reinterpret_cast<uint4*>(smem_dst + byte_off) =
             *reinterpret_cast<const uint4*>(gmem_src + byte_off);
 #endif
     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_CP_ASYNC
     ult::ptx::cp_async_commit();
 #endif
 }
@@ -718,11 +689,7 @@ __device__ __forceinline__ void exec_w4a16_gemv_v1(
             const uint16_t* const row_scales = scales + static_cast<size_t>(global_row) * num_groups;
             float acc = 0.0f;
             for (uint32_t g = lane_id; g < num_groups; g += 32u) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 const uint4 packed = ult::ptx::ldg_u4(row_q4_v4 + g);
-#else
-                const uint4 packed = row_q4_v4[g];
-#endif
                 acc = fmaf(dot_w4_group32_lop3(packed, s_act_h2, x_bf16, g, use_act_cache),
                            ult::bf16_to_f32(__ldg(row_scales + g)), acc);
             }
@@ -754,11 +721,11 @@ __device__ __forceinline__ void exec_w4a16_gemv_v1(
             prefetch_bytes_async_v1(pages->page[stage ^ 1u],
                                     w_q4 + static_cast<size_t>(row_begin + next_off) * row_bytes,
                                     next_rows * row_bytes, tid);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_CP_ASYNC
             ult::ptx::cp_async_wait_group<1>();
 #endif
         } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_CP_ASYNC
             ult::ptx::cp_async_wait_all();
 #endif
         }
@@ -840,11 +807,11 @@ __device__ __forceinline__ void exec_swiglu_mlp_v1(
             prefetch_bytes_async_v1(pages->page[stage ^ 1u],
                                     w_gu + static_cast<size_t>(row_begin + next_off) * pair_bytes,
                                     next_pairs * pair_bytes, tid);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_CP_ASYNC
             ult::ptx::cp_async_wait_group<1>();
 #endif
         } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_CP_ASYNC
             ult::ptx::cp_async_wait_all();
 #endif
         }
@@ -901,11 +868,7 @@ ult_persistent_decode_megakernel_v2(
 
     uint32_t my_sense = 0u;
     if constexpr (UseSenseBarrier) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         my_sense = ult::ptx::ld_acquire_gpu_u32(d_barrier_state + 1);
-#else
-        my_sense = atomicAdd(d_barrier_state + 1, 0u);
-#endif
     }
 
     for (int pc = 0; pc < num_ops; ++pc) {
@@ -1044,8 +1007,8 @@ static ult_status_t query_coop_for_kernel(
     if (coop_support == 0) {
         return ULT_ERR_UNSUPPORTED;
     }
-    int num_sms = 0;
-    if (cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device_id) != cudaSuccess || num_sms <= 0) {
+    const int num_sms = ult::query_device_caps(device_id).num_sms;
+    if (num_sms <= 0) {
         return ULT_ERR_CUDA;
     }
     int max_blocks_per_sm = 0;

@@ -1,5 +1,13 @@
 #include "ult_driver_engine.hpp"
-#include "ult_cubin_sm86_embedded.hpp"
+#if defined(__has_include)
+#  if __has_include("ult_cubin_sm61_embedded.hpp")
+#    include "ult_cubin_sm61_embedded.hpp"
+#  else
+#    include "ult_cubin_sm86_embedded.hpp"
+#  endif
+#else
+#  include "ult_cubin_sm86_embedded.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>

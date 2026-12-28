@@ -10,20 +10,25 @@ namespace ult {
 namespace attn {
 
 __device__ __forceinline__ int32_t safe_dp4a_s32(int32_t a, int32_t b, int32_t c) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_DP4A
     return ult::ptx::dp4a_s32(a, b, c);
 #else
-    (void)a; (void)b;
-    return c;
+    int32_t sum = c;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int32_t av = static_cast<int8_t>((a >> (i * 8)) & 0xFF);
+        const int32_t bv = static_cast<int8_t>((b >> (i * 8)) & 0xFF);
+        sum += av * bv;
+    }
+    return sum;
 #endif
 }
 
 __device__ __forceinline__ uint4 safe_ldg_u4(const void* ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && ULT_HAS_DP4A
     return ult::ptx::ldg_u4(ptr);
 #else
-    (void)ptr;
-    return make_uint4(0u, 0u, 0u, 0u);
+    return *reinterpret_cast<const uint4*>(ptr);
 #endif
 }
 
@@ -844,6 +849,17 @@ ULT_API ult_status_t ult_qsa_decode_int4_dpos(
         return ULT_ERR_INVALID_ARG;
     }
 
+    int device_id = 0;
+    if (cudaGetDevice(&device_id) != cudaSuccess) {
+        return ULT_ERR_CUDA;
+    }
+    /* Split count scales with the actual SM count (20 on GTX 1080, 28 on RTX 3060). */
+    const ult::DeviceCaps& caps = ult::query_device_caps(device_id);
+    int effective_splits = n_splits;
+    if (caps.num_sms > 0 && effective_splits > caps.num_sms) {
+        effective_splits = caps.num_sms;
+    }
+
     const cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
 
     ult::attn::qsa_prep_kv_int4_dpos_kernel<<<
@@ -859,12 +875,12 @@ ULT_API ult_status_t ult_qsa_decode_int4_dpos(
     }
 
     ult::attn::qsa_sparse_attn_split_int4_kernel<<<
-        dim3(static_cast<unsigned int>(n_head_kv), static_cast<unsigned int>(n_splits), 1u),
+        dim3(static_cast<unsigned int>(n_head_kv), static_cast<unsigned int>(effective_splits), 1u),
         dim3(256u, 1u, 1u), 0, cu_stream>>>(
         q_i8_even_buf, q_i8_odd_buf, q_sum8_buf, q_scale_buf,
         k_int4_cache, v_int4_cache, k_scale_f16, v_scale_f16,
         sel_tokens, d_n_sel, partial_out, partial_m, partial_l,
-        n_head_kv, n_splits);
+        n_head_kv, effective_splits);
     if (cudaGetLastError() != cudaSuccess) {
         return ULT_ERR_CUDA;
     }
@@ -872,7 +888,7 @@ ULT_API ult_status_t ult_qsa_decode_int4_dpos(
     ult::attn::qsa_sparse_attn_combine_gate_kernel<<<
         dim3(static_cast<unsigned int>(n_head_q), 1u, 1u),
         dim3(256u, 1u, 1u), 0, cu_stream>>>(
-        partial_out, partial_m, partial_l, gate_bf16, out_bf16, n_splits);
+        partial_out, partial_m, partial_l, gate_bf16, out_bf16, effective_splits);
 
     return (cudaGetLastError() == cudaSuccess) ? ULT_OK : ULT_ERR_CUDA;
 }

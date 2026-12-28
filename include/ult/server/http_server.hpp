@@ -41,7 +41,7 @@ struct ServerConfig {
     int         recv_timeout_ms  = 30000;
 };
 
-/* Pure C++20 zero-dependency single-client loopback HTTP/1.1 + SSE server (Winsock2 on Windows).
+/* Pure C++20 zero-dependency single-client loopback HTTP/1.1 + SSE server (Winsock2 on Windows, POSIX sockets on Linux).
  * Intentionally single-threaded to serialize single-GPU inference cleanly with zero lock contention;
  * bind strictly to 127.0.0.1 for local desktop/harness use. */
 class HttpServer {

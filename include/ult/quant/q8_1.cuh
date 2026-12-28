@@ -100,34 +100,22 @@ __device__ __forceinline__ void warp_quantize_q8_1(
     BlockQ8_1* dst_blk
 ) {
     const float vf = ult::finite_or_zero(v);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const float amax = __uint_as_float(ult::ptx::redux_sync_max_u32(__float_as_uint(vf) & 0x7FFFFFFFu));
-#else
-    const float amax = ult::warp_reduce_max(fabsf(vf));
-#endif
     const float d = amax * (1.0f / 127.0f);
     const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     const int q = clamp_q8(vf * inv_d);
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int q_sum = ult::ptx::redux_sync_add_s32(q);
     if (lane == 0) {
+#if ULT_HAS_FAST_FP16_MATH
         const __half2 ds = __floats2half2_rn(d, d * static_cast<float>(q_sum));
         *reinterpret_cast<uint32_t*>(&dst_blk->d_f16) = *reinterpret_cast<const uint32_t*>(&ds);
-    }
 #else
-    constexpr unsigned FULL_MASK = 0xffffffffu;
-    int q_sum = q;
-    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 16);
-    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 8);
-    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 4);
-    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 2);
-    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 1);
-    if (lane == 0) {
-        dst_blk->d_f16 = ult::f32_to_f16(d);
-        dst_blk->s_f16 = ult::f32_to_f16(d * static_cast<float>(q_sum));
-    }
+        const uint32_t ds = static_cast<uint32_t>(ult::f32_to_f16(d)) |
+                            (static_cast<uint32_t>(ult::f32_to_f16(d * static_cast<float>(q_sum))) << 16);
+        *reinterpret_cast<uint32_t*>(&dst_blk->d_f16) = ds;
 #endif
+    }
     dst_blk->qs[lane] = static_cast<int8_t>(q);
 }
 
@@ -138,38 +126,22 @@ __device__ __forceinline__ void warp_quantize_q8_1_prefill(
     BlockQ8_1* dst_blk
 ) {
     const float vf = ult::finite_or_zero(v);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const float amax = __uint_as_float(ult::ptx::redux_sync_max_u32(__float_as_uint(vf) & 0x7FFFFFFFu));
-#else
-    const float amax = ult::warp_reduce_max(fabsf(vf));
-#endif
     const float d = amax * (1.0f / 127.0f);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const float inv_d = (amax > 0.0f) ? (127.0f * ult::ptx::rcp_approx_ftz_f32(amax)) : 0.0f;
-#else
-    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-#endif
     const int q = clamp_q8(vf * inv_d);
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int q_sum = ult::ptx::redux_sync_add_s32(q);
     if (lane == 0) {
+#if ULT_HAS_FAST_FP16_MATH
         const __half2 ds = __floats2half2_rn(d, d * static_cast<float>(q_sum));
         *reinterpret_cast<uint32_t*>(&dst_blk->d_f16) = *reinterpret_cast<const uint32_t*>(&ds);
-    }
 #else
-    constexpr unsigned FULL_MASK = 0xffffffffu;
-    int q_sum = q;
-    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 16);
-    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 8);
-    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 4);
-    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 2);
-    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 1);
-    if (lane == 0) {
-        dst_blk->d_f16 = ult::f32_to_f16(d);
-        dst_blk->s_f16 = ult::f32_to_f16(d * static_cast<float>(q_sum));
-    }
+        const uint32_t ds = static_cast<uint32_t>(ult::f32_to_f16(d)) |
+                            (static_cast<uint32_t>(ult::f32_to_f16(d * static_cast<float>(q_sum))) << 16);
+        *reinterpret_cast<uint32_t*>(&dst_blk->d_f16) = ds;
 #endif
+    }
     dst_blk->qs[lane] = static_cast<int8_t>(q);
 }
 
@@ -248,11 +220,7 @@ __device__ __forceinline__ void subwarp8_quantize_q8_1_vec4_prefill(
     amax = fmaxf(amax, __shfl_xor_sync(FULL_MASK, amax, 1, 8));
 
     const float d = amax * (1.0f / 127.0f);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const float inv_d = (amax > 0.0f) ? (127.0f * ult::ptx::rcp_approx_ftz_f32(amax)) : 0.0f;
-#else
-    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-#endif
 
     int q[4];
     int local_sum = 0;
@@ -268,8 +236,14 @@ __device__ __forceinline__ void subwarp8_quantize_q8_1_vec4_prefill(
     q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 1, 8);
 
     if (lane8 == 0) {
+#if ULT_HAS_FAST_FP16_MATH
         const __half2 ds = __floats2half2_rn(d, d * static_cast<float>(q_sum));
         *reinterpret_cast<uint32_t*>(&dst_blk->d_f16) = *reinterpret_cast<const uint32_t*>(&ds);
+#else
+        const uint32_t ds = static_cast<uint32_t>(ult::f32_to_f16(d)) |
+                            (static_cast<uint32_t>(ult::f32_to_f16(d * static_cast<float>(q_sum))) << 16);
+        *reinterpret_cast<uint32_t*>(&dst_blk->d_f16) = ds;
+#endif
     }
     reinterpret_cast<uint32_t*>(dst_blk->qs)[lane8] = pack_i8x4(q[0], q[1], q[2], q[3]);
 }
@@ -291,17 +265,10 @@ __device__ __forceinline__ void subwarp4_quantize_q8_1_vec8_mma_prefill(
         vf[i] = ult::finite_or_zero(v[i]);
         amax = fmaxf(amax, fabsf(vf[i]));
     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     amax = fmaxf(amax, ult::ptx::shfl_xor_sync_f32(0xffffffffu, amax, 2));
     amax = fmaxf(amax, ult::ptx::shfl_xor_sync_f32(0xffffffffu, amax, 1));
     const float d = amax * (1.0f / 127.0f);
     const float inv_d = (amax > 0.0f) ? (127.0f * ult::ptx::rcp_approx_ftz_f32(amax)) : 0.0f;
-#else
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-    const float d = amax * (1.0f / 127.0f);
-    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-#endif
     int q[8];
     int qsum = 0;
 #pragma unroll
@@ -309,13 +276,8 @@ __device__ __forceinline__ void subwarp4_quantize_q8_1_vec8_mma_prefill(
         q[i] = clamp_q8(vf[i] * inv_d);
         qsum += q[i];
     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     qsum += ult::ptx::shfl_xor_sync_s32(0xffffffffu, qsum, 2);
     qsum += ult::ptx::shfl_xor_sync_s32(0xffffffffu, qsum, 1);
-#else
-    qsum += __shfl_xor_sync(0xffffffffu, qsum, 2);
-    qsum += __shfl_xor_sync(0xffffffffu, qsum, 1);
-#endif
 
     auto pack_i8x2 = [](int a, int b) -> uint32_t {
         const uint32_t lo = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(a)));
@@ -326,19 +288,11 @@ __device__ __forceinline__ void subwarp4_quantize_q8_1_vec8_mma_prefill(
     const uint32_t p1 = pack_i8x2(q[2], q[3]);
     const uint32_t p2 = pack_i8x2(q[4], q[5]);
     const uint32_t p3 = pack_i8x2(q[6], q[7]);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const uint32_t e0 = ult::ptx::shfl_xor_sync_u32(0xffffffffu, (tid_in_grp & 1) ? p0 : p1, 1);
     const uint32_t pair01 = (tid_in_grp & 1) ? (e0 | (p1 << 16)) : (p0 | (e0 << 16));
     const uint32_t e2 = ult::ptx::shfl_xor_sync_u32(0xffffffffu, (tid_in_grp & 1) ? p2 : p3, 1);
     const uint32_t pair23 = (tid_in_grp & 1) ? (e2 | (p3 << 16)) : (p2 | (e2 << 16));
     const uint32_t other  = ult::ptx::shfl_xor_sync_u32(0xffffffffu, (tid_in_grp & 2) ? pair01 : pair23, 2);
-#else
-    const uint32_t e0 = __shfl_xor_sync(0xffffffffu, (tid_in_grp & 1) ? p0 : p1, 1);
-    const uint32_t pair01 = (tid_in_grp & 1) ? (e0 | (p1 << 16)) : (p0 | (e0 << 16));
-    const uint32_t e2 = __shfl_xor_sync(0xffffffffu, (tid_in_grp & 1) ? p2 : p3, 1);
-    const uint32_t pair23 = (tid_in_grp & 1) ? (e2 | (p3 << 16)) : (p2 | (e2 << 16));
-    const uint32_t other  = __shfl_xor_sync(0xffffffffu, (tid_in_grp & 2) ? pair01 : pair23, 2);
-#endif
     const uint32_t lo32   = (tid_in_grp & 2) ? other  : pair01;
     const uint32_t hi32   = (tid_in_grp & 2) ? pair23 : other;
     if (write_ok) {
@@ -346,8 +300,14 @@ __device__ __forceinline__ void subwarp4_quantize_q8_1_vec8_mma_prefill(
         q32[0] = lo32;
         q32[1] = hi32;
         if (tid_in_grp == 0) {
+#if ULT_HAS_FAST_FP16_MATH
             const __half2 ds = __floats2half2_rn(d, d * static_cast<float>(qsum));
             *reinterpret_cast<uint32_t*>(&dst_blk->d_f16) = *reinterpret_cast<const uint32_t*>(&ds);
+#else
+            const uint32_t ds = static_cast<uint32_t>(ult::f32_to_f16(d)) |
+                                (static_cast<uint32_t>(ult::f32_to_f16(d * static_cast<float>(qsum))) << 16);
+            *reinterpret_cast<uint32_t*>(&dst_blk->d_f16) = ds;
+#endif
         }
     }
 }
@@ -375,11 +335,7 @@ __device__ __forceinline__ void load_bf16x8_coherent(const uint16_t* ptr, float 
 /* Load 8 consecutive BF16 values using 128-bit uint4 when 16B-aligned, else safe scalar loads. */
 __device__ __forceinline__ void load_bf16x8(const uint16_t* ptr, float (&out)[8]) {
     if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         const uint4 v = ult::ptx::ldg_u4(ptr);
-#else
-        const uint4 v = *reinterpret_cast<const uint4*>(ptr);
-#endif
         out[0] = ult::bf16_to_f32(static_cast<uint16_t>(v.x & 0xFFFFu));
         out[1] = ult::bf16_to_f32(static_cast<uint16_t>(v.x >> 16));
         out[2] = ult::bf16_to_f32(static_cast<uint16_t>(v.y & 0xFFFFu));

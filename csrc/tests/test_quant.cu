@@ -10,11 +10,14 @@
 
 #include "ult/core/test_harness.hpp"
 #include "ult/core/ult_math.cuh"
+#include "ult/core/ult_ptx.cuh"
 #include "ult/core/ult_types.h"
 #include "ult/quant/ggml_vecdotq.cuh"
 #include "ult/quant/prefill_tc_kquants.cuh"
 #include "ult/quant/q8_1.cuh"
+#include "ult/quant/tcb_m16.cuh"
 #include "ult/quant/w4a16_lop3.cuh"
+#include "ult/runtime/kv_q8_helpers.cuh"
 #include "ult/ult_c_api.h"
 
 namespace {
@@ -2250,7 +2253,6 @@ ULT_TEST(quant_wave4_q6_sub32_and_int4swiz_exact) {
 ULT_TEST(wave48_lfm2_qkvg_pure_remainder_4way_sk_exact_and_stress) {
     constexpr int M = 2048, dim_q = 1024, dim_kv = 512, K = 1024;
     constexpr int NB = K / 256;
-    constexpr int nq8 = K / 32;
     std::mt19937 rng(48481u);
     std::uniform_real_distribution<float> dist_x(-0.5f, 0.5f);
     std::uniform_real_distribution<float> dist_d(0.01f, 0.04f);
@@ -2670,6 +2672,312 @@ ULT_TEST(wave59_q4k_prescale_fma_magic_exhaustive_exact) {
         }
     }
     ULT_CHECK(tested == 0x7C00u * 64u);
+}
+
+namespace {
+
+__global__ void sm61_bf16_shim_kernel(
+    const float*    in,
+    uint16_t*       out_sc,
+    uint32_t*       out_pk,
+    int             n_pairs
+) {
+    const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx < n_pairs) {
+        const float lo = in[idx * 2 + 0];
+        const float hi = in[idx * 2 + 1];
+        out_pk[idx] = ult::ptx::cvt_rn_bf16x2_f32(lo, hi);
+        out_sc[idx * 2 + 0] = ult::ptx::cvt_rn_bf16_f32(lo);
+        out_sc[idx * 2 + 1] = ult::ptx::cvt_rn_bf16_f32(hi);
+    }
+}
+
+__global__ void sm61_redux_shim_kernel(
+    const uint32_t* in_u,
+    const int32_t*  in_i,
+    uint32_t*       out_full_max,
+    int32_t*        out_full_add,
+    uint32_t*       out_sub_max,
+    int32_t*        out_sub_add
+) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const uint32_t vu = in_u[lane];
+    const int32_t  vi = in_i[lane];
+    out_full_max[lane] = ult::ptx::redux_sync_max_u32(vu);
+    out_full_add[lane] = ult::ptx::redux_sync_add_s32(vi);
+    out_sub_max[lane]  = ult::ptx::redux_sync_max_u32_subwarp16(vu);
+    out_sub_add[lane]  = ult::ptx::redux_sync_add_s32_subwarp16(vi);
+}
+
+__global__ void sm61_sigmoid_shim_kernel(
+    const float* in,
+    float*       out,
+    int          n
+) {
+    const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx < n) {
+        out[idx] = ult::ptx::sigmoid_approx_f32(in[idx]);
+    }
+}
+
+__global__ void sm61_magic_check_kernel(int32_t* bad) {
+    const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int stride = static_cast<int>(gridDim.x * blockDim.x);
+    int32_t local_bad = 0;
+
+    /* 0x4B400000 int32 -> float magic (exhaustive over single-block Q4_K/Q5_K dot range) */
+    for (int32_t x = -131072 + tid; x <= 131072; x += stride) {
+        const float ref = static_cast<float>(x);
+        const float g1 = ult::quant::tcb::i32_to_f32_magic(x);
+        const float g2 = ult::quant::q4k_i32_to_f32_magic(x);
+        const float g3 = ult::runtime::ops::kv_q8_i32_dot_to_f32(x);
+        if (__float_as_uint(g1) != __float_as_uint(ref) ||
+            __float_as_uint(g2) != __float_as_uint(ref) ||
+            __float_as_uint(g3) != __float_as_uint(ref)) {
+            ++local_bad;
+        }
+    }
+
+    /* q6k_s8_to_f32_magic for all int8 scale values */
+    for (int32_t s = -128 + tid; s <= 127; s += stride) {
+        const float got = ult::quant::tcb::q6k_s8_to_f32_magic(s);
+        const float ref = static_cast<float>(s);
+        if (__float_as_uint(got) != __float_as_uint(ref)) ++local_bad;
+    }
+
+    /* 0x4B000000 u6 magic */
+    for (uint32_t u = static_cast<uint32_t>(tid); u < 64u; u += static_cast<uint32_t>(stride)) {
+        const float got = ult::quant::tcb::u6_to_f32_magic(u);
+        const float ref = static_cast<float>(u);
+        if (__float_as_uint(got) != __float_as_uint(ref)) ++local_bad;
+    }
+
+    /* 0x4B000000 byte_perm u8 magic at all 4 byte shifts */
+    for (uint32_t b = static_cast<uint32_t>(tid); b < 256u; b += static_cast<uint32_t>(stride)) {
+        const uint32_t pack = b | (((b + 1u) & 0xFFu) << 8) |
+                              (((b + 2u) & 0xFFu) << 16) | (((b + 3u) & 0xFFu) << 24);
+        for (int s = 0; s < 4; ++s) {
+            const uint32_t byte = (pack >> (s * 8)) & 0xFFu;
+            const float got = ult::quant::q4k_u8_to_f32_shift(pack, s * 8);
+            const float ref = static_cast<float>(byte);
+            if (__float_as_uint(got) != __float_as_uint(ref)) ++local_bad;
+        }
+    }
+
+    /* ^0x80808080 + 0x4B000000 byte_perm signed int8 scale unpack (all 12 scale slots) */
+    for (uint32_t b = static_cast<uint32_t>(tid); b < 256u; b += static_cast<uint32_t>(stride)) {
+        const uint32_t w = b | (b << 8) | (b << 16) | (b << 24);
+        const uint4 sc4 = make_uint4(w, w, w, w);
+        const float ref = static_cast<float>(static_cast<int8_t>(b));
+        for (int idx = 0; idx < 12; ++idx) {
+            const float got = ult::quant::tcb::q6k_sc_u4_get_f32(sc4, idx);
+            if (__float_as_uint(got) != __float_as_uint(ref)) ++local_bad;
+        }
+    }
+
+    /* ^0x80808080 + 0x6400 FP16-magic Q8_0 scaled int8x4 unpack */
+    if (tid < 256) {
+        const uint32_t b = static_cast<uint32_t>(tid);
+        const uint32_t u = b | (b << 8) | (b << 16) | (b << 24);
+        const uint16_t scales[4] = {0x3C00u, 0xB800u, 0x4200u, 0x0001u}; /* 1.0, -0.5, 3.0, 2^-24 */
+        const float ref = static_cast<float>(static_cast<int8_t>(b));
+        for (int s = 0; s < 4; ++s) {
+            const float4 got = ult::runtime::ops::kv_q8_unpack_f4_scaled(u, scales[s]);
+            const float expected = ref * ult::f16_to_f32(scales[s]);
+            auto same = [](float a, float b) {
+                if (a == 0.0f && b == 0.0f) return true; /* +0/-0 sign is not significant */
+                return __float_as_uint(a) == __float_as_uint(b);
+            };
+            if (!same(got.x, expected) || !same(got.y, expected) ||
+                !same(got.z, expected) || !same(got.w, expected)) {
+                ++local_bad;
+            }
+        }
+    }
+
+    /* 0x4B400000 fused-FMA q6k_mul_i32_magic */
+    if (tid < 256) {
+        const int32_t s_v = tid - 128;
+        const float fs = ult::quant::tcb::q6k_s8_to_f32_magic(s_v);
+        const float nfs = -(fs * 12582912.0f);
+        const int32_t ds[9] = {-65536, -32768, -1024, -1, 0, 1, 1024, 32768, 65536};
+        for (int i = 0; i < 9; ++i) {
+            const int32_t d_i32 = ds[i];
+            const float got = ult::quant::tcb::q6k_mul_i32_magic(fs, nfs, d_i32);
+            const float ref = static_cast<float>(s_v * d_i32);
+            if (__float_as_uint(got) != __float_as_uint(ref)) ++local_bad;
+        }
+    }
+
+    if (local_bad != 0) atomicAdd(bad, local_bad);
+}
+
+uint16_t sm61_cpu_f32_to_bf16(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    if ((u & 0x7FFFFFFFu) == 0x7F800000u) return static_cast<uint16_t>(u >> 16);
+    const uint32_t lsb = (u >> 16) & 1u;
+    return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
+}
+
+} /* namespace */
+
+ULT_TEST(sm61_ptx_shims_exact) {
+    const ult::DeviceCaps& caps = ult::query_device_caps();
+    bool ok = true;
+
+    /* 1. Software cvt_rn_bf16_f32 / cvt_rn_bf16x2_f32: NaN 0x7FC0u, Inf, +/-0, ties-to-even */
+    {
+        std::vector<float> vals = {
+            0.0f, -0.0f, 1.0f, -1.0f,
+            1.00390625f, 1.01171875f, -1.00390625f, -1.01171875f, /* BF16 midpoints: even/odd ties */
+            1.5f, -1.5f, 3.14159265f, -2.71828183f,
+            1e-6f, -1e-6f, 1e-38f, -1e-38f,
+            65504.0f, -65504.0f, 1e20f, -1e20f,
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::signaling_NaN(),
+            -std::numeric_limits<float>::quiet_NaN(),
+            42.5f, -0.125f, 2.0f
+        };
+        /* Extra finite RNE sweep */
+        std::mt19937 rng(6161u);
+        std::uniform_real_distribution<float> fd(-1.0e4f, 1.0e4f);
+        for (int i = 0; i < 1024; ++i) vals.push_back(fd(rng));
+        if ((vals.size() & 1u) != 0u) vals.push_back(0.0f);
+        const int n_pairs = static_cast<int>(vals.size() / 2);
+
+        float* d_in = nullptr; uint16_t* d_sc = nullptr; uint32_t* d_pk = nullptr;
+        ULT_CHECK(cudaMalloc(&d_in, vals.size() * sizeof(float)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_sc, vals.size() * sizeof(uint16_t)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_pk, n_pairs * sizeof(uint32_t)) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_in, vals.data(), vals.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        sm61_bf16_shim_kernel<<<(n_pairs + 127) / 128, 128>>>(d_in, d_sc, d_pk, n_pairs);
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        std::vector<uint16_t> h_sc(vals.size());
+        std::vector<uint32_t> h_pk(n_pairs);
+        ULT_CHECK(cudaMemcpy(h_sc.data(), d_sc, h_sc.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(h_pk.data(), d_pk, h_pk.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        cudaFree(d_in); cudaFree(d_sc); cudaFree(d_pk);
+
+        auto check_one = [&](uint16_t got, float x) {
+            if (std::isnan(x)) {
+                if (!caps.has_ampere_tc()) {
+                    ULT_CHECK_EQ(got, static_cast<uint16_t>(0x7FC0u));
+                } else {
+                    ULT_CHECK_EQ(static_cast<uint16_t>(got & 0x7FFFu), static_cast<uint16_t>(0x7FC0u));
+                }
+            } else {
+                ULT_CHECK_EQ(got, sm61_cpu_f32_to_bf16(x));
+            }
+        };
+        for (int i = 0; i < n_pairs; ++i) {
+            const float lo = vals[static_cast<size_t>(i) * 2 + 0];
+            const float hi = vals[static_cast<size_t>(i) * 2 + 1];
+            check_one(h_sc[static_cast<size_t>(i) * 2 + 0], lo);
+            check_one(h_sc[static_cast<size_t>(i) * 2 + 1], hi);
+            const uint16_t elo = sm61_cpu_f32_to_bf16(lo);
+            const uint16_t ehi = sm61_cpu_f32_to_bf16(hi);
+            if (!std::isnan(lo) && !std::isnan(hi)) {
+                const uint32_t epk = static_cast<uint32_t>(elo) | (static_cast<uint32_t>(ehi) << 16);
+                ULT_CHECK_EQ(h_pk[static_cast<size_t>(i)], epk);
+            }
+        }
+    }
+
+    /* 2. redux_sync_* fallback (__shfl_xor_sync on sm_61) full-warp and subwarp16 */
+    {
+        std::vector<uint32_t> hu(32);
+        std::vector<int32_t> hi(32);
+        for (int lane = 0; lane < 32; ++lane) {
+            hu[static_cast<size_t>(lane)] = static_cast<uint32_t>((lane * 37 + 13) & 0xFFFF);
+            hi[static_cast<size_t>(lane)] = lane - 16;
+        }
+        uint32_t *du = nullptr, *dfm = nullptr, *dsm = nullptr;
+        int32_t *di = nullptr, *dfa = nullptr, *dsa = nullptr;
+        ULT_CHECK(cudaMalloc(&du, 32 * 4) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&di, 32 * 4) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&dfm, 32 * 4) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&dfa, 32 * 4) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&dsm, 32 * 4) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&dsa, 32 * 4) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(du, hu.data(), 32 * 4, cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(di, hi.data(), 32 * 4, cudaMemcpyHostToDevice) == cudaSuccess);
+        sm61_redux_shim_kernel<<<1, 32>>>(du, di, dfm, dfa, dsm, dsa);
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        std::vector<uint32_t> hfm(32), hsm(32);
+        std::vector<int32_t> hfa(32), hsa(32);
+        ULT_CHECK(cudaMemcpy(hfm.data(), dfm, 32 * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(hfa.data(), dfa, 32 * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(hsm.data(), dsm, 32 * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(hsa.data(), dsa, 32 * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+        cudaFree(du); cudaFree(di); cudaFree(dfm); cudaFree(dfa); cudaFree(dsm); cudaFree(dsa);
+
+        uint32_t full_max = 0;
+        int32_t full_add = 0;
+        for (int i = 0; i < 32; ++i) {
+            full_max = std::max(full_max, hu[static_cast<size_t>(i)]);
+            full_add += hi[static_cast<size_t>(i)];
+        }
+        for (int half = 0; half < 2; ++half) {
+            uint32_t sub_max = 0;
+            int32_t sub_add = 0;
+            for (int i = half * 16; i < half * 16 + 16; ++i) {
+                sub_max = std::max(sub_max, hu[static_cast<size_t>(i)]);
+                sub_add += hi[static_cast<size_t>(i)];
+            }
+            for (int i = half * 16; i < half * 16 + 16; ++i) {
+                ULT_CHECK_EQ(hfm[static_cast<size_t>(i)], full_max);
+                ULT_CHECK_EQ(hfa[static_cast<size_t>(i)], full_add);
+                ULT_CHECK_EQ(hsm[static_cast<size_t>(i)], sub_max);
+                ULT_CHECK_EQ(hsa[static_cast<size_t>(i)], sub_add);
+            }
+        }
+    }
+
+    /* 3. sigmoid_approx_f32 vs FP32 CPU reference */
+    {
+        std::vector<float> xs;
+        for (int i = -200; i <= 200; ++i) xs.push_back(static_cast<float>(i) * 0.1f);
+        float *dx = nullptr, *do_ = nullptr;
+        ULT_CHECK(cudaMalloc(&dx, xs.size() * 4) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&do_, xs.size() * 4) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(dx, xs.data(), xs.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess);
+        sm61_sigmoid_shim_kernel<<<(static_cast<int>(xs.size()) + 127) / 128, 128>>>(dx, do_, static_cast<int>(xs.size()));
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        std::vector<float> got(xs.size());
+        ULT_CHECK(cudaMemcpy(got.data(), do_, xs.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+        cudaFree(dx); cudaFree(do_);
+        for (size_t i = 0; i < xs.size(); ++i) {
+            const double ref = 1.0 / (1.0 + std::exp(-static_cast<double>(xs[i])));
+            if (!std::isfinite(got[i]) || std::fabs(static_cast<double>(got[i]) - ref) > 1.0e-4) {
+                std::fprintf(stderr, "  FAIL sm61 sigmoid x=%.4f got=%.8f ref=%.8f\n",
+                             static_cast<double>(xs[i]), static_cast<double>(got[i]), ref);
+                ok = false;
+            }
+        }
+    }
+
+    /* 4. Exact 0-ULP magic conversions: 0x4B000000 / 0x4B400000 / ^0x80808080 */
+    {
+        int32_t* d_bad = nullptr;
+        ULT_CHECK(cudaMalloc(&d_bad, sizeof(int32_t)) == cudaSuccess);
+        ULT_CHECK(cudaMemset(d_bad, 0, sizeof(int32_t)) == cudaSuccess);
+        sm61_magic_check_kernel<<<64, 256>>>(d_bad);
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        int32_t bad = -1;
+        ULT_CHECK(cudaMemcpy(&bad, d_bad, sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        cudaFree(d_bad);
+        if (bad != 0) {
+            std::fprintf(stderr, "  FAIL sm61 magic conversions mismatches=%d\n", static_cast<int>(bad));
+            ok = false;
+        }
+    }
+
+    ULT_CHECK(ok);
+    std::printf("    [sm61_ptx_shims_exact] BF16/NaN/RNE + redux + sigmoid + magics PASS\n");
 }
 
 #ifdef ULT_TEST_QUANT_MAIN

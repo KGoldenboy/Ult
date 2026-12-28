@@ -1,29 +1,54 @@
-"""Zero-dependency NVRTC 12.4 + CUDA Driver API runtime for sm_86 (RTX 3060, Windows).
+"""Zero-dependency NVRTC + CUDA Driver API runtime (Windows & Linux, auto-detected GPU arch).
 
-Loads `nvrtc64_120_0.dll` directly from PyTorch's bundled `lib/` directory and
-`nvcuda.dll` from Windows System32, compiles raw CUDA C++ (no external headers
-required) to PTX with disk caching under `E:\\polynomial-for-AI\\inference\\.ptx_cache`,
-and launches kernels via `cuLaunchKernel` on `torch.cuda.current_stream().cuda_stream`
-(100% `torch.cuda.CUDAGraph`-safe).
+Loads NVRTC from PyTorch's bundled `lib/` directory (or system library on Linux) and
+the CUDA Driver (`nvcuda.dll` on Windows, `libcuda.so.1` on Linux), compiles raw CUDA C++
+(no external headers required) to PTX with disk caching under `$ULT_PTX_CACHE_DIR` (or
+`inference/.ptx_cache` next to this file), and launches kernels via `cuLaunchKernel` on
+`torch.cuda.current_stream().cuda_stream` (100% `torch.cuda.CUDAGraph`-safe).
 """
 
 from __future__ import annotations
 
 import ctypes
+import glob
 import hashlib
 import os
+import sys
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import torch
 
-PTX_CACHE_DIR = r"E:\polynomial-for-AI\inference\.ptx_cache"
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+PTX_CACHE_DIR = os.environ.get("ULT_PTX_CACHE_DIR") or os.path.join(_THIS_DIR, ".ptx_cache")
 
-DEFAULT_NVRTC_OPTIONS: Tuple[str, ...] = (
-    "--gpu-architecture=compute_86",
-    "--use_fast_math",
-)
 
-# Shared header-free CUDA C++ preamble for NVRTC on Windows (no <cuda_bf16.h> needed).
+def _detect_gpu_arch() -> str:
+    """Return NVRTC `--gpu-architecture` suffix for the active GPU (e.g. `61`, `86`, `89`)."""
+    env_arch = os.environ.get("ULT_CUDA_ARCH", "").strip()
+    if env_arch:
+        return env_arch.replace("compute_", "").replace("sm_", "")
+    try:
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability(torch.cuda.current_device())
+            return f"{int(major)}{int(minor)}"
+    except Exception:
+        pass
+    # Fallback when no CUDA device is visible at import time (e.g. CPU-only tooling).
+    return "86"
+
+
+def _get_ptx_cache_dir() -> str:
+    return os.environ.get("ULT_PTX_CACHE_DIR") or PTX_CACHE_DIR
+
+
+def _default_nvrtc_options() -> Tuple[str, ...]:
+    # NOTE: --use_fast_math is intentionally NOT enabled (numerics/fidelity invariant).
+    return (f"--gpu-architecture=compute_{_detect_gpu_arch()}",)
+
+
+DEFAULT_NVRTC_OPTIONS: Tuple[str, ...] = _default_nvrtc_options()
+
+# Shared header-free CUDA C++ preamble for NVRTC (no <cuda_bf16.h> needed).
 BF16_PREAMBLE = r"""
 __device__ __forceinline__ float bf16_to_f32(unsigned short h) {
     return __uint_as_float(((unsigned int)h) << 16);
@@ -73,16 +98,42 @@ __device__ __forceinline__ float fast_sigmoid(float x) {
 
 
 class _NvrtcApi:
-    """Thin ctypes binding to PyTorch's bundled nvrtc64_120_0.dll."""
+    """Thin ctypes binding to PyTorch's bundled NVRTC library (Windows DLL / Linux .so)."""
 
     def __init__(self) -> None:
         torch_lib_dir = os.path.join(os.path.dirname(torch.__file__), "lib")
-        if hasattr(os, "add_dll_directory") and os.path.isdir(torch_lib_dir):
-            self._dll_dir_handle = os.add_dll_directory(torch_lib_dir)
-        nvrtc_path = os.path.join(torch_lib_dir, "nvrtc64_120_0.dll")
-        if not os.path.isfile(nvrtc_path):
-            raise FileNotFoundError(f"nvrtc64_120_0.dll not found at {nvrtc_path}")
-        dll = ctypes.WinDLL(nvrtc_path)
+        if sys.platform == "win32":
+            if hasattr(os, "add_dll_directory") and os.path.isdir(torch_lib_dir):
+                self._dll_dir_handle = os.add_dll_directory(torch_lib_dir)
+            nvrtc_path = os.path.join(torch_lib_dir, "nvrtc64_120_0.dll")
+            if not os.path.isfile(nvrtc_path):
+                matches = sorted(glob.glob(os.path.join(torch_lib_dir, "nvrtc64_*.dll")))
+                if not matches:
+                    raise FileNotFoundError(f"nvrtc64_120_0.dll not found at {nvrtc_path}")
+                nvrtc_path = matches[0]
+            dll = ctypes.WinDLL(nvrtc_path)
+        else:
+            candidates: List[str] = []
+            if os.path.isdir(torch_lib_dir):
+                candidates += sorted(glob.glob(os.path.join(torch_lib_dir, "libnvrtc.so*")))
+            candidates += [
+                "libnvrtc.so",
+                "libnvrtc.so.12",
+                "libnvrtc.so.12.4",
+                "libnvrtc.so.12.8",
+            ]
+            dll = None
+            last_err: Optional[Exception] = None
+            for cand in candidates:
+                try:
+                    dll = ctypes.CDLL(cand)
+                    break
+                except OSError as exc:
+                    last_err = exc
+            if dll is None:
+                raise FileNotFoundError(
+                    f"libnvrtc.so not found (searched torch lib dir {torch_lib_dir} and system paths)"
+                ) from last_err
         self.dll = dll
 
         dll.nvrtcGetErrorString.argtypes = [ctypes.c_int]
@@ -135,8 +186,10 @@ class _NvrtcApi:
         self,
         source: str,
         name: str = "kernel.cu",
-        options: Sequence[str] = DEFAULT_NVRTC_OPTIONS,
+        options: Optional[Sequence[str]] = None,
     ) -> bytes:
+        if options is None:
+            options = _default_nvrtc_options()
         prog = ctypes.c_void_p()
         src_bytes = source.encode("utf-8")
         name_bytes = name.encode("utf-8")
@@ -174,10 +227,13 @@ class _NvrtcApi:
 
 
 class _CudaDriverApi:
-    """Thin ctypes binding to Windows nvcuda.dll (CUDA Driver API)."""
+    """Thin ctypes binding to CUDA Driver API (`nvcuda.dll` / `libcuda.so.1`)."""
 
     def __init__(self) -> None:
-        dll = ctypes.WinDLL("nvcuda.dll")
+        if sys.platform == "win32":
+            dll = ctypes.WinDLL("nvcuda.dll")
+        else:
+            dll = ctypes.CDLL("libcuda.so.1")
         self.dll = dll
 
         dll.cuGetErrorName.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)]
@@ -475,11 +531,15 @@ class CudaModule:
 def compile_and_load(
     source: str,
     name: str = "lfm3_kernels",
-    options: Sequence[str] = DEFAULT_NVRTC_OPTIONS,
+    options: Optional[Sequence[str]] = None,
     include_bf16_preamble: bool = True,
-    cache_dir: str = PTX_CACHE_DIR,
+    cache_dir: Optional[str] = None,
 ) -> CudaModule:
     """Compile CUDA C++ source via NVRTC with on-disk PTX caching and load into CUDA."""
+    if options is None:
+        options = _default_nvrtc_options()
+    if cache_dir is None:
+        cache_dir = _get_ptx_cache_dir()
     full_source = (BF16_PREAMBLE + "\n" + source) if include_bf16_preamble else source
     key_material = f"{name}|{'|'.join(options)}|{full_source}".encode("utf-8")
     digest = hashlib.sha256(key_material).hexdigest()
@@ -518,17 +578,29 @@ class _CUaccessPolicyWindow(ctypes.Structure):
     ]
 
 
+def _get_l2_cache_bytes() -> int:
+    """Return active device L2 cache size in bytes (fallback 3 MiB if unavailable)."""
+    try:
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        l2 = int(getattr(props, "L2_cache_size", 0) or 0)
+        if l2 > 0:
+            return l2
+    except Exception:
+        pass
+    return 3 * 1024 * 1024
+
+
 def pin_l2_window(
     ptr: int,
     num_bytes: int,
     hit_ratio: float = 1.0,
     stream: Optional[int] = None,
 ) -> bool:
-    """Pin a device memory window (e.g. <= 3 MB conv-state) in Ampere L2 cache.
+    """Pin a device memory window (e.g. conv-state) in the device L2 cache.
 
     Uses `cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE)` +
     `cuStreamSetAttribute(CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW)` with
-    graceful no-op fallback if unsupported on Windows WDDM.
+    graceful no-op fallback if unsupported (e.g. Pascal or Windows WDDM).
     Returns True if the access policy window was accepted by the CUDA driver.
     """
     try:
@@ -537,10 +609,10 @@ def pin_l2_window(
         if not driver._has_stream_attr or num_bytes <= 0 or ptr == 0:
             return False
 
-        # Reserve persisting L2 budget (RTX 3060 has 3 MB total L2; cap at 3 MB)
+        # Reserve persisting L2 budget capped to the actual device L2 size.
         if driver._has_ctx_limit:
             CU_LIMIT_PERSISTING_L2_CACHE_SIZE = 0x06
-            limit_bytes = min(int(num_bytes), 3 * 1024 * 1024)
+            limit_bytes = min(int(num_bytes), _get_l2_cache_bytes())
             driver.dll.cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, limit_bytes)
 
         CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW = 1

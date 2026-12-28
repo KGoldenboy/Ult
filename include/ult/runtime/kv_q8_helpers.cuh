@@ -37,14 +37,10 @@ inline const char* kv_cache_type_name(KvCacheType t) {
 #if defined(__CUDACC__)
 namespace ops {
 
-/* Wave 24: Warp-wide max(|x|) via Ampere redux.sync.max.u32 (0-ULP bit-exact for finite inputs). */
+/* Wave 24: Warp-wide max(|x|) via Wave 1 redux shim (native redux.sync on sm_80+, butterfly on sm_61). */
 __device__ __forceinline__ float kv_q8_warp_max_abs(float v) {
     const float vf = ult::finite_or_zero(v);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return __uint_as_float(ult::ptx::redux_sync_max_u32(__float_as_uint(vf) & 0x7FFFFFFFu));
-#else
-    return ult::warp_reduce_max(fabsf(vf));
-#endif
 }
 
 /* Wave 24: Round-up FP16 scale with 2^-14 normal floor (prevents 1e-8f underflow -> 0.0f in FP16).
@@ -69,15 +65,11 @@ inline constexpr float kKvQ8Log2e = 1.4426950408889634074f;
 inline constexpr float kKvQ8Ln2   = 0.6931471805599453094f;
 
 __device__ __forceinline__ float kv_q8_fast_ex2(float x) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return ult::ptx::ex2_approx_ftz_f32(x);
-#else
-    return exp2f(x);
-#endif
 }
 
 __device__ __forceinline__ int32_t kv_q8_dp4a_s32(int32_t a, int32_t b, int32_t c) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_DP4A
     return ult::ptx::dp4a_s32(a, b, c);
 #else
     int32_t acc = c;
@@ -90,16 +82,7 @@ __device__ __forceinline__ int32_t kv_q8_dp4a_s32(int32_t a, int32_t b, int32_t 
 }
 
 __device__ __forceinline__ int32_t kv_q8_warp_reduce_sum_s32(int32_t v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return ult::ptx::redux_sync_add_s32(v);
-#else
-    v += __shfl_xor_sync(0xffffffffu, v, 16);
-    v += __shfl_xor_sync(0xffffffffu, v, 8);
-    v += __shfl_xor_sync(0xffffffffu, v, 4);
-    v += __shfl_xor_sync(0xffffffffu, v, 2);
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
-    return v;
-#endif
 }
 
 __device__ __forceinline__ int32_t kv_q8_subwarp16_reduce_sum_s32(int32_t v) {
@@ -164,16 +147,17 @@ __device__ __forceinline__ float4 kv_q8_unpack_f4_scaled(uint32_t u, uint16_t sc
 /* Wave 25: Zero-I2F FP16-magic (0x6400) unpack of 8 signed int8_t (uint2) * raw FP16 scale
  * into 4 packed half2 values (uint4) for FlashAttn TC. Uses __hsub2 + __hmul2 (0 I2F, 0 F2FP). */
 __device__ __forceinline__ uint4 kv_q8_unpack_h2x4(uint32_t u0, uint32_t u1, uint16_t sc_u16) {
-    const uint32_t h1152_bits = 0x64806480u; /* (1152.0h, 1152.0h) */
-    const __half2 h1152 = *reinterpret_cast<const __half2*>(&h1152_bits);
-    const __half sc_h = *reinterpret_cast<const __half*>(&sc_u16);
-    const __half2 sc_h2 = __halves2half2(sc_h, sc_h);
     const uint32_t u0_off = u0 ^ 0x80808080u;
     const uint32_t u1_off = u1 ^ 0x80808080u;
     const uint32_t p0_bits = __byte_perm(u0_off, 0x64006400u, 0x5150u);
     const uint32_t p1_bits = __byte_perm(u0_off, 0x64006400u, 0x5352u);
     const uint32_t p2_bits = __byte_perm(u1_off, 0x64006400u, 0x5150u);
     const uint32_t p3_bits = __byte_perm(u1_off, 0x64006400u, 0x5352u);
+#if ULT_HAS_FAST_FP16_MATH
+    const uint32_t h1152_bits = 0x64806480u; /* (1152.0h, 1152.0h) */
+    const __half2 h1152 = *reinterpret_cast<const __half2*>(&h1152_bits);
+    const __half sc_h = *reinterpret_cast<const __half*>(&sc_u16);
+    const __half2 sc_h2 = __halves2half2(sc_h, sc_h);
     const __half2 o0 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p0_bits), h1152), sc_h2);
     const __half2 o1 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p1_bits), h1152), sc_h2);
     const __half2 o2 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p2_bits), h1152), sc_h2);
@@ -184,6 +168,19 @@ __device__ __forceinline__ uint4 kv_q8_unpack_h2x4(uint32_t u0, uint32_t u1, uin
         *reinterpret_cast<const uint32_t*>(&o2),
         *reinterpret_cast<const uint32_t*>(&o3)
     );
+#else
+    /* GP104 sm_61 is 1:64 FP16x2: do the 0x6400 magic unpack in FP32 FMA, then pack half2. */
+    const float sc = ult::f16_to_f32(sc_u16);
+    auto unpack_pair = [&](uint32_t bits) -> uint32_t {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&bits));
+        const float lo = fmaf(f.x, sc, -1152.0f * sc);
+        const float hi = fmaf(f.y, sc, -1152.0f * sc);
+        return static_cast<uint32_t>(ult::f32_to_f16(lo)) |
+               (static_cast<uint32_t>(ult::f32_to_f16(hi)) << 16);
+    };
+    return make_uint4(unpack_pair(p0_bits), unpack_pair(p1_bits),
+                      unpack_pair(p2_bits), unpack_pair(p3_bits));
+#endif
 }
 
 /* Wave 49B: Unpack 16 signed int8_t (uint4) * raw FP16 scale into two uint4 (8 half2),
@@ -194,10 +191,6 @@ __device__ __forceinline__ void kv_q8_unpack_h2x8(
     uint4&   out0,
     uint4&   out1
 ) {
-    const uint32_t h1152_bits = 0x64806480u;
-    const __half2 h1152 = *reinterpret_cast<const __half2*>(&h1152_bits);
-    const __half sc_h = *reinterpret_cast<const __half*>(&sc_u16);
-    const __half2 sc_h2 = __halves2half2(sc_h, sc_h);
     const uint32_t x_off = r.x ^ 0x80808080u;
     const uint32_t y_off = r.y ^ 0x80808080u;
     const uint32_t z_off = r.z ^ 0x80808080u;
@@ -210,6 +203,11 @@ __device__ __forceinline__ void kv_q8_unpack_h2x8(
     const uint32_t p5 = __byte_perm(z_off, 0x64006400u, 0x5352u);
     const uint32_t p6 = __byte_perm(w_off, 0x64006400u, 0x5150u);
     const uint32_t p7 = __byte_perm(w_off, 0x64006400u, 0x5352u);
+#if ULT_HAS_FAST_FP16_MATH
+    const uint32_t h1152_bits = 0x64806480u;
+    const __half2 h1152 = *reinterpret_cast<const __half2*>(&h1152_bits);
+    const __half sc_h = *reinterpret_cast<const __half*>(&sc_u16);
+    const __half2 sc_h2 = __halves2half2(sc_h, sc_h);
     const __half2 o0 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p0), h1152), sc_h2);
     const __half2 o1 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p1), h1152), sc_h2);
     const __half2 o2 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p2), h1152), sc_h2);
@@ -228,6 +226,19 @@ __device__ __forceinline__ void kv_q8_unpack_h2x8(
         *reinterpret_cast<const uint32_t*>(&o5),
         *reinterpret_cast<const uint32_t*>(&o6),
         *reinterpret_cast<const uint32_t*>(&o7));
+#else
+    /* GP104 sm_61 is 1:64 FP16x2: unpack via FP32 FMA, then pack half2. */
+    const float sc = ult::f16_to_f32(sc_u16);
+    auto unpack_pair = [&](uint32_t bits) -> uint32_t {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&bits));
+        const float lo = fmaf(f.x, sc, -1152.0f * sc);
+        const float hi = fmaf(f.y, sc, -1152.0f * sc);
+        return static_cast<uint32_t>(ult::f32_to_f16(lo)) |
+               (static_cast<uint32_t>(ult::f32_to_f16(hi)) << 16);
+    };
+    out0 = make_uint4(unpack_pair(p0), unpack_pair(p1), unpack_pair(p2), unpack_pair(p3));
+    out1 = make_uint4(unpack_pair(p4), unpack_pair(p5), unpack_pair(p6), unpack_pair(p7));
+#endif
 }
 
 /* Wave 25: Per-head INT8 Q quantization in prologue with log2-folded FP32 scale.

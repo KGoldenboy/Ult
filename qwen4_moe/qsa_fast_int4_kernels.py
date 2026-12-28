@@ -25,13 +25,14 @@ from typing import Optional
 
 import torch
 
-_INFERENCE_DIR = r"E:\polynomial-for-AI\inference"
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+_INFERENCE_DIR = os.path.abspath(os.path.join(_THIS_DIR, "..", "inference"))
 if _INFERENCE_DIR not in sys.path:
     sys.path.insert(0, _INFERENCE_DIR)
 
 from cuda_runtime import CudaModule, compile_and_load
 
-PTX_CACHE_DIR_QWEN4 = r"E:\polynomial-for-AI\qwen4_moe\.ptx_cache"
+PTX_CACHE_DIR_QWEN4 = os.environ.get("ULT_PTX_CACHE_DIR") or os.path.join(_THIS_DIR, ".ptx_cache")
 
 _QSA_FAST_INT4_CUDA_SRC = r"""
 __device__ __forceinline__ int dp4a(int a, int b, int c) {

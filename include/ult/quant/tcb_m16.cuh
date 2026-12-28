@@ -12,10 +12,18 @@
 
 #if defined(__CUDACC__)
 
+/* TC-B IMMA helpers require Ampere (sm_80+) tensor cores. The guard includes the host pass
+ * (!defined(__CUDA_ARCH__)) so host launch stubs still see the symbols. */
+#if !defined(__CUDA_ARCH__) || ULT_HAS_AMPERE_MMA
+#define ULT_TCB_IMMA_AVAILABLE 1
+#else
+#define ULT_TCB_IMMA_AVAILABLE 0
+#endif
+
 namespace ult::quant::tcb {
 
 __device__ __forceinline__ uint4 ldg_u4_stream(const void* ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_DP4A
     return ult::ptx::ldg_u4_cs(ptr);
 #else
     return *reinterpret_cast<const uint4*>(ptr);
@@ -28,7 +36,7 @@ __device__ __forceinline__ void safe_mma_m16n8k32_s8(
     const uint32_t (&b)[2],
     const int32_t (&c)[4]
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_AMPERE_MMA
     ult::ptx::mma_m16n8k32_s8(d, a, b, c);
 #else
     d[0] = d[1] = d[2] = d[3] = 0;
@@ -41,7 +49,7 @@ __device__ __forceinline__ void safe_mma_m16n8k16_s8(
     const uint32_t (&b)[1],
     const int32_t (&c)[4]
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_AMPERE_MMA
     ult::ptx::mma_m16n8k16_s8(d, a, b, c);
 #else
     d[0] = d[1] = d[2] = d[3] = 0;
@@ -77,6 +85,7 @@ __device__ __forceinline__ void unpack_q4k_hdr_u4(
 }
 
 /* Direct L1-cached BlockQ8_1 pair loader for Q4_K mma.sync.m16n8k32 (0 B sm_a!). */
+#if ULT_TCB_IMMA_AVAILABLE
 __device__ __forceinline__ void load_q8_pair_m16(
     const BlockQ8_1* __restrict__ activations,
     int                           n_q8,
@@ -140,6 +149,8 @@ __device__ __forceinline__ void load_q8_pair_m16(
         da1_hi = 0.0f; sa1_hi = 0.0f;
     }
 }
+#endif
+
 
 /* 1x coalesced 128-byte LDG.E.128 load of 8 Q4_K rows into warp-private XOR-swizzled SMEM.
  * Wave 35: Template StreamW=false uses L1/L2 cached __ldg for small K<=1024 weights (< 3 MiB L2). */
@@ -191,6 +202,7 @@ __device__ __forceinline__ void load_q4k_tile8_warp(
 
 /* Wave 35: Bank-free SMEM staging of M<=16 BlockQ8_1 activations directly in
  * mma.sync.m16n8k32.s8 A-fragment layout (1x LDS.128 per qb, 1x LDS.64 broadcast for d/s). */
+#if ULT_TCB_IMMA_AVAILABLE
 template <int kMaxQ8, int kThreads>
 __device__ __forceinline__ void stage_q8_m16_tcb_k32(
     const BlockQ8_1* __restrict__ activations,
@@ -234,6 +246,15 @@ __device__ __forceinline__ void stage_q8_m16_tcb_k32(
         s_a_ds[qb][g] = make_uint2(ds0, ds1);
     }
 }
+#else
+template <int kMaxQ8, int kThreads>
+__device__ __forceinline__ void stage_q8_m16_tcb_k32(
+    const BlockQ8_1* __restrict__,
+    int, int, int,
+    uint4 (&)[kMaxQ8][32],
+    uint2 (&)[kMaxQ8][8]
+) {}
+#endif
 
 /* Wave 27: Zero-I2F magic conversions for Q4_K TC-B MMA epilogue.
  * 0x4B400000 (1.5 * 2^23 = 12,582,912.0f) is 0-ULP bit-exact for all |x| <= 2^22 (4,194,303).
@@ -265,7 +286,7 @@ __device__ __forceinline__ int32_t q6k_sc_u4_get(const uint4& sc4, int idx) {
 /* Wave 43C: Zero-IADD3 Wave-40 scale unpack (^ 0x80808080 + __byte_perm - 8388736.0f). */
 __device__ __forceinline__ float q6k_sc_u4_get_f32(const uint4& sc4, int idx) {
     const uint32_t w = (idx < 4) ? sc4.x : ((idx < 8) ? sc4.y : ((idx < 12) ? sc4.z : sc4.w));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_DP4A
     const uint32_t u = w ^ 0x80808080u;
     return __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7650u + static_cast<uint32_t>(idx & 3))) - 8388736.0f;
 #else
@@ -274,6 +295,7 @@ __device__ __forceinline__ float q6k_sc_u4_get_f32(const uint4& sc4, int idx) {
 }
 
 /* Evaluates ALL 4 chunks c=0..3 from 1x-loaded TcbQ4kWarpSmem (bit-exact vs B=1 DP4A!). */
+#if ULT_TCB_IMMA_AVAILABLE
 __device__ __forceinline__ void q4k_tile8_mma_4c(
     const TcbQ4kWarpSmem&         sm,
     const BlockQ8_1* __restrict__ activations,
@@ -347,9 +369,24 @@ __device__ __forceinline__ void q4k_tile8_mma_4c(
         }
     }
 }
+#else
+__device__ __forceinline__ void q4k_tile8_mma_4c(
+    const TcbQ4kWarpSmem&, const BlockQ8_1* __restrict__, int, int, int, int, int, int, int,
+    bool is_first, float (&acc)[4][4]
+) {
+    if (is_first) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) acc[c][k] = 0.0f;
+        }
+    }
+}
+#endif
 
 /* Wave 35: SMEM-staged Q4_K TC-B 4-chunk evaluator (2x LDS.128 + 2x LDS.64 broadcast per chunk).
  * Identical FP32 math & zero-I2F magic as q4k_tile8_mma_4c => 0-ULP bit-exact vs B=1! */
+#if ULT_TCB_IMMA_AVAILABLE
 template <int kMaxQ8>
 __device__ __forceinline__ void q4k_tile8_mma_4c_smem(
     const TcbQ4kWarpSmem& sm,
@@ -433,6 +470,21 @@ __device__ __forceinline__ void q4k_tile8_mma_4c_smem(
         }
     }
 }
+#else
+template <int kMaxQ8>
+__device__ __forceinline__ void q4k_tile8_mma_4c_smem(
+    const TcbQ4kWarpSmem&, const uint4 (&)[kMaxQ8][32], const uint2 (&)[kMaxQ8][8],
+    int, int, int, int, int, int, bool is_first, float (&acc)[4][4]
+) {
+    if (is_first) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) acc[c][k] = 0.0f;
+        }
+    }
+}
+#endif
 
 /* 1x coalesced 128-byte LDG.E.128 load of 8 Q6_K_SoA rows into warp-private XOR-swizzled SMEM.
  * Wave 43A: StreamW=false keeps SmallK (<= 1 MiB) Q6_K_SoA weights L2-cached on sm_86. */
@@ -487,6 +539,7 @@ __device__ __forceinline__ void load_q6k_tile8_warp(
 }
 
 /* Evaluates ALL 4 chunks c=0..3 from 1x-loaded TcbQ6kWarpSmem (bit-exact vs B=1 DP4A!). */
+#if ULT_TCB_IMMA_AVAILABLE
 __device__ __forceinline__ void q6k_tile8_mma_4c(
     const TcbQ6kWarpSmem&         sm,
     const BlockQ8_1* __restrict__ activations,
@@ -575,9 +628,24 @@ __device__ __forceinline__ void q6k_tile8_mma_4c(
         }
     }
 }
+#else
+__device__ __forceinline__ void q6k_tile8_mma_4c(
+    const TcbQ6kWarpSmem&, const BlockQ8_1* __restrict__, int, int, int, int, int, int, int,
+    bool is_first, float (&acc)[4][4]
+) {
+    if (is_first) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) acc[c][k] = 0.0f;
+        }
+    }
+}
+#endif
 
 /* Wave 38: SMEM-staged Q6_K_SoA TC-B 4-chunk evaluator (reuses stage_q8_m16_tcb_k32 s_a_qs/s_a_ds).
  * Identical FP32 math & zero-I2F fused-FMA magic as q6k_tile8_mma_4c => 0-ULP bit-exact vs B=1! */
+#if ULT_TCB_IMMA_AVAILABLE
 template <int kMaxQ8>
 __device__ __forceinline__ void q6k_tile8_mma_4c_smem(
     const TcbQ6kWarpSmem& sm,
@@ -664,6 +732,21 @@ __device__ __forceinline__ void q6k_tile8_mma_4c_smem(
         }
     }
 }
+#else
+template <int kMaxQ8>
+__device__ __forceinline__ void q6k_tile8_mma_4c_smem(
+    const TcbQ6kWarpSmem&, const uint4 (&)[kMaxQ8][32], const uint2 (&)[kMaxQ8][8],
+    int, int, int, int, int, int, bool is_first, float (&acc)[4][4]
+) {
+    if (is_first) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) acc[c][k] = 0.0f;
+        }
+    }
+}
+#endif
 
 /* Stores all 4 chunks c=0..3 for one 16x8 tile into s_red[wid][4][16][8] (1 barrier total!). */
 __device__ __forceinline__ void store_warp_tile8_4c(

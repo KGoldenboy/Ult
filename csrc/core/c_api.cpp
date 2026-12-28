@@ -1,4 +1,5 @@
 #include "ult/ult_c_api.h"
+#include "ult/core/ult_platform.h"
 #include "runtime_internal.hpp"
 
 extern "C" {

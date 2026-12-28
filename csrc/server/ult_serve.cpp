@@ -92,6 +92,9 @@ int main(int argc, char** argv) {
     ult::server::HttpServer srv(scfg);
     g_srv = &srv;
     std::signal(SIGINT, on_sigint);
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     srv.set_handler([&](const ult::server::HttpRequest& req, const ult::server::StreamWriteFn& sse) {
         return ult::server::handle_openai_request(state, req, sse);
     });

@@ -1,9 +1,17 @@
 #include "gguf_loader.hpp"
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -150,6 +158,7 @@ GgufFile::~GgufFile() {
 }
 
 void GgufFile::close() {
+#ifdef _WIN32
     if (base_) {
         UnmapViewOfFile(base_);
         base_ = nullptr;
@@ -162,6 +171,17 @@ void GgufFile::close() {
         CloseHandle(static_cast<HANDLE>(file_handle_));
         file_handle_ = nullptr;
     }
+#else
+    if (base_) {
+        ::munmap(const_cast<uint8_t*>(base_), file_size_);
+        base_ = nullptr;
+    }
+    if (file_handle_) {
+        const int fd = static_cast<int>(reinterpret_cast<intptr_t>(file_handle_)) - 1;
+        if (fd >= 0) ::close(fd);
+        file_handle_ = nullptr;
+    }
+#endif
     file_size_ = 0;
     tensors_.clear();
     vocab_.clear();
@@ -212,6 +232,7 @@ size_t GgufFile::compute_tensor_bytes(GgmlType type, const std::vector<int64_t>&
 
 bool GgufFile::open(const std::string& path) {
     close();
+#ifdef _WIN32
     HANDLE fh = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (fh == INVALID_HANDLE_VALUE) {
@@ -238,6 +259,31 @@ bool GgufFile::open(const std::string& path) {
     map_handle_  = mh;
     base_        = static_cast<const uint8_t*>(view);
     file_size_   = static_cast<size_t>(fsz.QuadPart);
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        std::fprintf(stderr, "[GgufFile] Cannot open: %s\n", path.c_str());
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < 24) {
+        ::close(fd);
+        return false;
+    }
+    const size_t fsize = static_cast<size_t>(st.st_size);
+    void* view = ::mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (view == MAP_FAILED) {
+        std::fprintf(stderr, "[GgufFile] mmap failed: %s\n", path.c_str());
+        ::close(fd);
+        return false;
+    }
+    (void)::madvise(view, fsize, MADV_SEQUENTIAL);
+    (void)::madvise(view, fsize, MADV_WILLNEED);
+    file_handle_ = reinterpret_cast<void*>(static_cast<intptr_t>(fd) + 1);
+    map_handle_  = nullptr;
+    base_        = static_cast<const uint8_t*>(view);
+    file_size_   = fsize;
+#endif
 
     BufReader r(base_, file_size_);
     char magic[4] = {};

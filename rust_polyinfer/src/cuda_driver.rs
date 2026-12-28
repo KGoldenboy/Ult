@@ -1,7 +1,8 @@
-//! Zero-dependency direct Windows `nvcuda.dll` CUDA Driver API FFI wrapper.
+//! Zero-dependency direct CUDA Driver API FFI wrapper.
 //!
-//! Dynamically loads `nvcuda.dll` at runtime via `kernel32.dll` (`LoadLibraryA` / `GetProcAddress`),
-//! requiring zero external crates and zero link-time CUDA SDK libraries.
+//! Dynamically loads `nvcuda.dll` on Windows (`LoadLibraryA` / `GetProcAddress`) and
+//! `libcuda.so.1` on Unix (`dlopen` / `dlsym` via raw libc FFI), requiring zero external
+//! crates and zero link-time CUDA SDK libraries.
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
@@ -26,10 +27,76 @@ pub const CU_STREAM_CAPTURE_MODE_RELAXED: i32 = 2;
 pub const CU_EVENT_DEFAULT: u32 = 0;
 pub const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 0x02;
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryA(lpLibFileName: *const i8) -> *mut c_void;
     fn GetProcAddress(hModule: *mut c_void, lpProcName: *const i8) -> *mut c_void;
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn dlopen(filename: *const i8, flags: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> i32;
+}
+
+#[cfg(unix)]
+const RTLD_NOW: i32 = 2;
+
+#[cfg(windows)]
+const CUDA_LIB_NAME: &str = "nvcuda.dll";
+#[cfg(unix)]
+const CUDA_LIB_NAME: &str = "libcuda.so.1";
+#[cfg(not(any(windows, unix)))]
+const CUDA_LIB_NAME: &str = "nvcuda.dll";
+
+unsafe fn open_library(name: &[u8]) -> *mut c_void {
+    #[cfg(windows)]
+    {
+        LoadLibraryA(name.as_ptr() as *const i8)
+    }
+    #[cfg(unix)]
+    {
+        dlopen(name.as_ptr() as *const i8, RTLD_NOW)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = name;
+        ptr::null_mut()
+    }
+}
+
+unsafe fn get_symbol(handle: *mut c_void, name: *const i8) -> *mut c_void {
+    #[cfg(windows)]
+    {
+        GetProcAddress(handle, name)
+    }
+    #[cfg(unix)]
+    {
+        dlsym(handle, name)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (handle, name);
+        ptr::null_mut()
+    }
+}
+
+#[allow(dead_code)]
+unsafe fn close_library(handle: *mut c_void) {
+    #[cfg(windows)]
+    {
+        let _ = handle;
+    }
+    #[cfg(unix)]
+    {
+        dlclose(handle);
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = handle;
+    }
 }
 
 type FnCuInit = unsafe extern "C" fn(u32) -> CUresult;
@@ -153,18 +220,18 @@ pub struct CudaDriver {
 }
 
 unsafe fn load_sym<T>(dll: *mut c_void, name: &[u8]) -> Result<T, String> {
-    let p = GetProcAddress(dll, name.as_ptr() as *const i8);
+    let p = get_symbol(dll, name.as_ptr() as *const i8);
     if p.is_null() {
         let s = CStr::from_bytes_with_nul(name)
             .map(|c| c.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "<invalid>".to_string());
-        return Err(format!("Missing symbol `{}` in nvcuda.dll", s));
+        return Err(format!("Missing symbol `{}` in {}", s, CUDA_LIB_NAME));
     }
     Ok(std::mem::transmute_copy(&p))
 }
 
 unsafe fn load_sym_opt<T>(dll: *mut c_void, name: &[u8]) -> Option<T> {
-    let p = GetProcAddress(dll, name.as_ptr() as *const i8);
+    let p = get_symbol(dll, name.as_ptr() as *const i8);
     if p.is_null() {
         None
     } else {
@@ -175,17 +242,20 @@ unsafe fn load_sym_opt<T>(dll: *mut c_void, name: &[u8]) -> Option<T> {
 impl CudaDriver {
     pub fn load() -> Result<Self, String> {
         unsafe {
-            let dll = LoadLibraryA(b"nvcuda.dll\0".as_ptr() as *const i8);
+            let lib_name = format!("{}\0", CUDA_LIB_NAME);
+            let dll = open_library(lib_name.as_bytes());
             if dll.is_null() {
-                return Err("Failed to LoadLibraryA(\"nvcuda.dll\")".to_string());
+                return Err(format!("Failed to load \"{}\"", CUDA_LIB_NAME));
             }
             let cuGraphInstantiateWithFlags =
                 load_sym_opt(dll, b"cuGraphInstantiateWithFlags\0");
             let cuGraphInstantiate_v2 = load_sym_opt(dll, b"cuGraphInstantiate_v2\0");
             if cuGraphInstantiateWithFlags.is_none() && cuGraphInstantiate_v2.is_none() {
                 return Err(
-                    "Neither cuGraphInstantiateWithFlags nor cuGraphInstantiate_v2 found in nvcuda.dll"
-                        .to_string(),
+                    format!(
+                        "Neither cuGraphInstantiateWithFlags nor cuGraphInstantiate_v2 found in {}",
+                        CUDA_LIB_NAME
+                    ),
                 );
             }
             Ok(Self {
@@ -342,10 +412,10 @@ impl CudaDriver {
     pub fn mem_host_alloc_mapped(&self, bytes: usize) -> Result<(*mut c_void, CUdeviceptr), String> {
         let f_alloc = self
             .cuMemHostAlloc
-            .ok_or("cuMemHostAlloc not available in nvcuda.dll")?;
+            .ok_or_else(|| format!("cuMemHostAlloc not available in {}", CUDA_LIB_NAME))?;
         let f_get = self
             .cuMemHostGetDevicePointer_v2
-            .ok_or("cuMemHostGetDevicePointer_v2 not available in nvcuda.dll")?;
+            .ok_or_else(|| format!("cuMemHostGetDevicePointer_v2 not available in {}", CUDA_LIB_NAME))?;
         let mut hptr: *mut c_void = ptr::null_mut();
         let alloc_b = bytes.max(64);
         let st = unsafe { f_alloc(&mut hptr, alloc_b, CU_MEMHOSTALLOC_DEVICEMAP) };

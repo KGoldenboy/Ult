@@ -47,6 +47,7 @@ def resolve_lib_path(explicit: Optional[str | Path] = None) -> Path:
     root = _repo_root()
     candidates = [
         root / "build" / "bin" / lib_name,
+        root / "build" / "lib" / lib_name,
         root / "build" / "bin" / "Release" / lib_name,
         root / "build" / "Release" / lib_name,
         root / "build" / lib_name,

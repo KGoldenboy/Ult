@@ -15,7 +15,7 @@ Eliminates ALL 4 bottlenecks of Python's 130.5 s cold load:
   4. **Zero-GGUF-Import Cold Start**: Shard 2 Engram PLE metadata (`data_offset`, `row_bytes`, `n_rows`,
      `ggml_type`, `dim`) is cached in `snapshot_meta.json`, so cold load NEVER even imports `gguf`!
 
-All caches are stored strictly on `E:\\models\\qwen4_fast_cache\\` (never on C:).
+Caches default to `$ULT_QWEN4_FAST_CACHE_DIR` or a portable per-user/`E:` models cache dir.
 """
 
 from __future__ import annotations
@@ -36,12 +36,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-os.environ.setdefault("TMP", r"E:\tmp")
-os.environ.setdefault("TEMP", r"E:\tmp")
-os.environ.setdefault("HF_HOME", r"E:\hf_cache")
+if os.name == "nt":
+    os.environ.setdefault("TMP", r"E:\tmp")
+    os.environ.setdefault("TEMP", r"E:\tmp")
+    os.environ.setdefault("HF_HOME", r"E:\hf_cache")
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
-_INFERENCE_DIR = r"E:\polynomial-for-AI\inference"
+_INFERENCE_DIR = os.path.abspath(os.path.join(_THIS_DIR, "..", "inference"))
 if _INFERENCE_DIR not in sys.path:
     sys.path.insert(0, _INFERENCE_DIR)
 if _THIS_DIR not in sys.path:
@@ -50,6 +51,7 @@ if _THIS_DIR not in sys.path:
 import numpy as np
 import torch
 
+from expert_cache import query_vram_info  # noqa: E402
 from gguf_loader import (  # noqa: E402
     DEFAULT_MODEL_DIR,
     SHARD1_NAME,
@@ -62,22 +64,33 @@ from gguf_loader import (  # noqa: E402
     get_pinned_host_device_pointer,
 )
 
-DEFAULT_FAST_CACHE_DIR = r"E:\models\qwen4_fast_cache"
-DEFAULT_W2_208_BIN = r"E:\models\Qwen4-35B-A3B-UD-IQ2_S\cold_experts_w2_208.bin"
-C2F_128_PATH = r"E:\models\Qwen4-35B-A3B-UD-IQ2_S\c2f_lm_head_r128.pt"
+_MODELS_ROOT = os.environ.get("ULT_QWEN4_MODELS_DIR") or (
+    r"E:\models" if os.name == "nt" else os.path.join(os.path.expanduser("~"), ".cache", "ult", "models")
+)
+DEFAULT_FAST_CACHE_DIR = os.environ.get("ULT_QWEN4_FAST_CACHE_DIR") or os.path.join(_MODELS_ROOT, "qwen4_fast_cache")
+DEFAULT_W2_208_BIN = os.environ.get("ULT_QWEN4_W2_208_BIN") or os.path.join(
+    _MODELS_ROOT, "Qwen4-35B-A3B-UD-IQ2_S", "cold_experts_w2_208.bin"
+)
+C2F_128_PATH = os.environ.get("ULT_QWEN4_C2F_128_PATH") or os.path.join(
+    _MODELS_ROOT, "Qwen4-35B-A3B-UD-IQ2_S", "c2f_lm_head_r128.pt"
+)
 EXPERT_PROJS = ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight")
 ALIGN = 256
+VRAM_RESERVE_BYTES = 512 * 1024 * 1024  # headroom for CUDA context / engine scratch
 
 
 def _align_up(x: int, align: int = ALIGN) -> int:
     return (x + align - 1) & ~(align - 1)
 
 
-def _check_e_free_gb(min_free_gb: float = 15.0) -> float:
-    usage = shutil.disk_usage("E:\\")
+def _check_disk_free_gb(path: str | Path, min_free_gb: float = 15.0) -> float:
+    p = Path(path)
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    usage = shutil.disk_usage(str(p if p.exists() else Path.cwd()))
     free_gb = usage.free / (1024 ** 3)
     if free_gb < min_free_gb:
-        raise RuntimeError(f"Drive E: has only {free_gb:.2f} GB free (< {min_free_gb:.1f} GB required)!")
+        raise RuntimeError(f"Path {p} has only {free_gb:.2f} GB free (< {min_free_gb:.1f} GB required)!")
     return free_gb
 
 
@@ -586,6 +599,76 @@ def _fill_pinned_slab_from_file(
             pos += sz
 
 
+def _copy_file_range_to_gpu_slab(
+    dst: torch.Tensor,
+    dst_offset: int,
+    file_path: str | Path,
+    file_offset: int,
+    n_bytes: int,
+    stage_pair: Tuple[torch.Tensor, torch.Tensor],
+    h2d_stream: torch.cuda.Stream,
+) -> None:
+    """Copy a file range into a preallocated GPU slab slice via pinned staging + async H2D."""
+    if n_bytes <= 0:
+        return
+    chunk_sz = int(stage_pair[0].numel())
+    np_views = [stage_pair[0].numpy(), stage_pair[1].numpy()]
+    ev = [torch.cuda.Event(), torch.cuda.Event()]
+    started = [False, False]
+    pos = 0
+    buf_idx = 0
+    with open(file_path, "rb", buffering=0) as f:
+        if file_offset > 0:
+            f.seek(file_offset)
+        while pos < n_bytes:
+            sz = min(chunk_sz, n_bytes - pos)
+            if started[buf_idx]:
+                ev[buf_idx].synchronize()
+            mv = memoryview(np_views[buf_idx])[:sz]
+            got = 0
+            while got < sz:
+                r = f.readinto(mv[got:])
+                if not r:
+                    raise EOFError(f"Unexpected EOF reading {file_path} at {file_offset + pos + got}")
+                got += r
+            with torch.cuda.stream(h2d_stream):
+                dst[dst_offset + pos : dst_offset + pos + sz].copy_(
+                    stage_pair[buf_idx][:sz], non_blocking=True
+                )
+                ev[buf_idx].record(h2d_stream)
+            started[buf_idx] = True
+            pos += sz
+            buf_idx ^= 1
+    torch.cuda.current_stream(dst.device).wait_stream(h2d_stream)
+
+
+def _fill_pinned_range_from_file(
+    pinned: torch.Tensor,
+    dst_offset: int,
+    file_path: str | Path,
+    file_offset: int,
+    n_bytes: int,
+    chunk_sz: int = 64 * 1024 * 1024,
+) -> None:
+    """Copy a file range into a pinned host tensor slice (portable POSIX/Win32 fallback)."""
+    if n_bytes <= 0:
+        return
+    mv_all = memoryview(pinned.numpy())
+    with open(file_path, "rb", buffering=0) as f:
+        if file_offset > 0:
+            f.seek(file_offset)
+        pos = 0
+        while pos < n_bytes:
+            sz = min(chunk_sz, n_bytes - pos)
+            got = 0
+            while got < sz:
+                r = f.readinto(mv_all[dst_offset + pos + got : dst_offset + pos + sz])
+                if not r:
+                    raise EOFError(f"Unexpected EOF reading {file_path} at {file_offset + pos + got}")
+                got += r
+            pos += sz
+
+
 # ---------------------------------------------------------------------------
 # One-Time CPU-Only Snapshot Cache Builder (0 MB GPU VRAM!)
 # ---------------------------------------------------------------------------
@@ -620,19 +703,19 @@ def build_fast_cache(
     meta_only: bool = False,
     verbose: bool = True,
 ) -> Dict[str, Any]:
-    """One-time CPU-only builder creating the flat-binary snapshot cache under `E:\\models\\qwen4_fast_cache\\`."""
+    """One-time CPU-only builder creating the flat-binary snapshot cache under `cache_dir`."""
     import gguf
     from gguf_loader import Qwen4HybridLoader, _is_routed_expert_tensor
     from quant_cold_experts_w2 import load_cold_experts_w2_header
 
     t0 = time.perf_counter()
-    free_gb = _check_e_free_gb(15.0)
     out_dir = Path(cache_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    free_gb = _check_disk_free_gb(out_dir, 15.0)
 
     if verbose:
         print(
-            f"[FastCache Builder] Building flat-binary snapshot in {out_dir} (E: free={free_gb:.2f} GB)...",
+            f"[FastCache Builder] Building flat-binary snapshot in {out_dir} (free={free_gb:.2f} GB)...",
             flush=True,
         )
 
@@ -1019,11 +1102,11 @@ def build_fast_cache(
         json.dump(meta, f)
 
     elapsed = time.perf_counter() - t0
-    free_after = shutil.disk_usage("E:\\").free / (1024 ** 3)
+    free_after = shutil.disk_usage(str(out_dir)).free / (1024 ** 3)
     if verbose:
         print(
             f"[FastCache Builder] DONE in {elapsed:.1f}s | Cache={(bb_cur + nat_cur + pin_cur + te_nbytes) / (1024**3):.2f} GiB | "
-            f"E: free={free_after:.2f} GB",
+            f"free={free_after:.2f} GB",
             flush=True,
         )
     return meta
@@ -1069,6 +1152,11 @@ class FastQwen4Loader:
         self.token_embd_on_cpu: bool = True
         self.output_weight_on_pinned: bool = False
         self.load_mtp: bool = False
+        self._vram_budgeted: bool = False
+        self.n_native_vram_per_layer: int = int(self.meta["n_hot"])
+        self.n_w2_vram_per_layer: int = int(self.meta["n_w2"])
+        self._native_layout: Dict[Tuple[int, str], Dict[str, Any]] = {}
+        self._w2_layout: Dict[Tuple[int, str], Dict[str, Any]] = {}
 
         t_tok0 = time.perf_counter()
         self.tokenizer = FastQwen4Tokenizer.from_json_file(self.cache_dir / "tokenizer_fast.json")
@@ -1114,58 +1202,197 @@ class FastQwen4Loader:
         )
         t_bb_s = time.perf_counter() - t_bb0
 
-        # 3. Stream native_vram_experts.bin -> ONE contiguous GPU slab
-        t_nat0 = time.perf_counter()
-        self._native_slab = _stream_file_to_gpu_slab(
-            self.cache_dir / "native_vram_experts.bin",
-            0,
-            int(self.meta["native_total_bytes"]),
-            self.device,
-            stage_pair,
-            h2d_stream,
-        )
-        t_nat_s = time.perf_counter() - t_nat0
+        # Auto-size VRAM hot-expert slots from cuMemGetInfo so 8 GB GPUs stay within budget.
+        native_meta = self.meta["native_meta"]
+        w2_entries = self.meta["w2_entries"]
+        pin_map = {(int(pm["layer"]), str(pm["proj"])): pm for pm in self.meta["pinned_meta"]}
+        native_total = int(self.meta["native_total_bytes"])
+        w2_total = int(self.meta["w2_total_bytes"])
+        required_full = int(self.meta["backbone_total_bytes"]) + native_total + w2_total
+        free_vram_b, _total_vram_b = query_vram_info(self.device)
+        self._vram_budgeted = bool(free_vram_b > 0 and required_full + VRAM_RESERVE_BYTES > free_vram_b)
 
-        # 4. Stream cold_experts_w2_208.bin DIRECTLY IN-PLACE -> ONE contiguous GPU slab!
-        t_w20 = time.perf_counter()
-        self._w2_slab = _stream_file_to_gpu_slab(
-            self.meta["w2_bin_path"],
-            int(self.meta["w2_payload_base"]),
-            int(self.meta["w2_total_bytes"]),
-            self.device,
-            stage_pair,
-            h2d_stream,
-        )
-        t_w2_s = time.perf_counter() - t_w20
+        if self._vram_budgeted:
+            avail = max(0, free_vram_b - VRAM_RESERVE_BYTES - int(self.meta["backbone_total_bytes"]))
+            native_bps = sum(int(nm["stride"]) for nm in native_meta)
+            max_native = max((int(nm["n_vram"]) for nm in native_meta), default=0)
+            n_native_vram = min(max_native, avail // native_bps) if native_bps > 0 else 0
+            avail -= n_native_vram * native_bps
+            w2_bps = sum(int(e["stride"]) for e in w2_entries)
+            max_w2 = max((int(e["n_w2"]) for e in w2_entries), default=0)
+            n_w2_vram = min(max_w2, avail // w2_bps) if w2_bps > 0 else 0
+            self.n_native_vram_per_layer = int(n_native_vram)
+            self.n_w2_vram_per_layer = int(n_w2_vram)
+            self.n_vram_experts_per_layer = int(n_native_vram)
 
-        # Free staging buffers before allocating 2.00 GiB Pinned RAM slab
-        torch.cuda.synchronize(self.device)
-        del stage_pair
+            # Build budgeted VRAM slabs + overflow pinned layout.
+            t_nat0 = time.perf_counter()
+            nat_vram_cur = 0
+            pinned_fills: List[Tuple[int, str | Path, int, int]] = []
+            pin_cur = 0
+            for nm in native_meta:
+                il = int(nm["layer"])
+                proj = str(nm["proj"])
+                stride = int(nm["stride"])
+                n_vram_meta = int(nm["n_vram"])
+                n_loaded = min(n_vram_meta, n_native_vram)
+                n_overflow = n_vram_meta - n_loaded
+                pm = pin_map[(il, proj)]
+                n_pin_old = int(pm["n_pinned"])
+                vram_off = nat_vram_cur
+                nat_vram_cur += n_loaded * stride
+                pin_off = pin_cur
+                pin_cur += (n_pin_old + n_overflow) * stride
+                pinned_fills.append((pin_off, self.cache_dir / "pinned_cold_experts.bin", int(pm["offset"]), n_pin_old * stride))
+                if n_overflow > 0:
+                    pinned_fills.append((
+                        pin_off + n_pin_old * stride,
+                        self.cache_dir / "native_vram_experts.bin",
+                        int(nm["offset"]) + n_loaded * stride,
+                        n_overflow * stride,
+                    ))
+                self._native_layout[(il, proj)] = {
+                    "vram_off": vram_off,
+                    "n_loaded": n_loaded,
+                    "n_overflow": n_overflow,
+                    "pin_off": pin_off,
+                    "n_pin_old": n_pin_old,
+                }
+            self._native_slab = torch.empty((nat_vram_cur,), device=self.device, dtype=torch.uint8)
+            for nm in native_meta:
+                lay = self._native_layout[(int(nm["layer"]), str(nm["proj"]))]
+                n_loaded = int(lay["n_loaded"])
+                if n_loaded > 0:
+                    _copy_file_range_to_gpu_slab(
+                        self._native_slab,
+                        int(lay["vram_off"]),
+                        self.cache_dir / "native_vram_experts.bin",
+                        int(nm["offset"]),
+                        n_loaded * int(nm["stride"]),
+                        stage_pair,
+                        h2d_stream,
+                    )
+            t_nat_s = time.perf_counter() - t_nat0
 
-        # 5. Allocate ONE contiguous Pinned RAM slab + register CUDA dev_ptr immediately;
-        #    stream `pinned_cold_experts.bin` asynchronously in background thread when `async_pinned=True`!
-        t_pin0 = time.perf_counter()
-        pin_bytes = int(self.meta["pinned_total_bytes"])
-        pin_alloc_bytes = (pin_bytes + 4095) & ~4095
-        self._pinned_slab = torch.empty((pin_alloc_bytes,), dtype=torch.uint8, pin_memory=True)
-        pinned_dev_base_all = get_pinned_host_device_pointer(self._pinned_slab)
-        pin_file = self.cache_dir / "pinned_cold_experts.bin"
+            t_w20 = time.perf_counter()
+            w2_vram_cur = 0
+            for ent in w2_entries:
+                il = int(ent["layer"])
+                proj = str(ent["proj"])
+                stride = int(ent["stride"])
+                n_w2_meta = int(ent["n_w2"])
+                n_loaded = min(n_w2_meta, n_w2_vram)
+                n_overflow = n_w2_meta - n_loaded
+                vram_off = w2_vram_cur
+                w2_vram_cur += n_loaded * stride
+                pin_off = pin_cur
+                pin_cur += n_overflow * stride
+                if n_overflow > 0:
+                    pinned_fills.append((
+                        pin_off,
+                        self.meta["w2_bin_path"],
+                        int(self.meta["w2_payload_base"]) + int(ent["offset"]) + n_loaded * stride,
+                        n_overflow * stride,
+                    ))
+                self._w2_layout[(il, proj)] = {
+                    "vram_off": vram_off,
+                    "n_loaded": n_loaded,
+                    "n_overflow": n_overflow,
+                    "pin_off": pin_off,
+                }
+            self._w2_slab = torch.empty((w2_vram_cur,), device=self.device, dtype=torch.uint8)
+            for ent in w2_entries:
+                lay = self._w2_layout[(int(ent["layer"]), str(ent["proj"]))]
+                n_loaded = int(lay["n_loaded"])
+                if n_loaded > 0:
+                    _copy_file_range_to_gpu_slab(
+                        self._w2_slab,
+                        int(lay["vram_off"]),
+                        self.meta["w2_bin_path"],
+                        int(self.meta["w2_payload_base"]) + int(ent["offset"]),
+                        n_loaded * int(ent["stride"]),
+                        stage_pair,
+                        h2d_stream,
+                    )
+            t_w2_s = time.perf_counter() - t_w20
 
-        if self.async_pinned:
-            def _bg_fill_pinned() -> None:
-                tb0 = time.perf_counter()
-                try:
-                    _fill_pinned_slab_from_file(self._pinned_slab, pin_file, pin_bytes)
-                finally:
-                    self._pinned_bg_time_s = time.perf_counter() - tb0
-                    self._pinned_ready.set()
+            torch.cuda.synchronize(self.device)
+            del stage_pair
 
-            self._pinned_thread = threading.Thread(target=_bg_fill_pinned, name="pinned-cold-loader", daemon=True)
-            self._pinned_thread.start()
+            t_pin0 = time.perf_counter()
+            pin_alloc_bytes = (pin_cur + 4095) & ~4095
+            self._pinned_slab = torch.empty((pin_alloc_bytes,), dtype=torch.uint8, pin_memory=True)
+            pinned_dev_base_all = get_pinned_host_device_pointer(self._pinned_slab)
+            if self.async_pinned:
+                def _bg_fill_budget_pinned() -> None:
+                    tb0 = time.perf_counter()
+                    try:
+                        for dst_off, fp, foff, nb in pinned_fills:
+                            _fill_pinned_range_from_file(self._pinned_slab, dst_off, fp, foff, nb)
+                    finally:
+                        self._pinned_bg_time_s = time.perf_counter() - tb0
+                        self._pinned_ready.set()
+
+                self._pinned_thread = threading.Thread(target=_bg_fill_budget_pinned, name="pinned-cold-loader", daemon=True)
+                self._pinned_thread.start()
+            else:
+                for dst_off, fp, foff, nb in pinned_fills:
+                    _fill_pinned_range_from_file(self._pinned_slab, dst_off, fp, foff, nb)
+                self._pinned_ready.set()
+            t_pin_s = time.perf_counter() - t_pin0
         else:
-            _fill_pinned_slab_from_file(self._pinned_slab, pin_file, pin_bytes)
-            self._pinned_ready.set()
-        t_pin_s = time.perf_counter() - t_pin0
+            # 3. Stream native_vram_experts.bin -> ONE contiguous GPU slab
+            t_nat0 = time.perf_counter()
+            self._native_slab = _stream_file_to_gpu_slab(
+                self.cache_dir / "native_vram_experts.bin",
+                0,
+                native_total,
+                self.device,
+                stage_pair,
+                h2d_stream,
+            )
+            t_nat_s = time.perf_counter() - t_nat0
+
+            # 4. Stream cold_experts_w2_208.bin DIRECTLY IN-PLACE -> ONE contiguous GPU slab!
+            t_w20 = time.perf_counter()
+            self._w2_slab = _stream_file_to_gpu_slab(
+                self.meta["w2_bin_path"],
+                int(self.meta["w2_payload_base"]),
+                w2_total,
+                self.device,
+                stage_pair,
+                h2d_stream,
+            )
+            t_w2_s = time.perf_counter() - t_w20
+
+            # Free staging buffers before allocating 2.00 GiB Pinned RAM slab
+            torch.cuda.synchronize(self.device)
+            del stage_pair
+
+            # 5. Allocate ONE contiguous Pinned RAM slab + register CUDA dev_ptr immediately;
+            #    stream `pinned_cold_experts.bin` asynchronously in background thread when `async_pinned=True`!
+            t_pin0 = time.perf_counter()
+            pin_bytes = int(self.meta["pinned_total_bytes"])
+            pin_alloc_bytes = (pin_bytes + 4095) & ~4095
+            self._pinned_slab = torch.empty((pin_alloc_bytes,), dtype=torch.uint8, pin_memory=True)
+            pinned_dev_base_all = get_pinned_host_device_pointer(self._pinned_slab)
+            pin_file = self.cache_dir / "pinned_cold_experts.bin"
+
+            if self.async_pinned:
+                def _bg_fill_pinned() -> None:
+                    tb0 = time.perf_counter()
+                    try:
+                        _fill_pinned_slab_from_file(self._pinned_slab, pin_file, pin_bytes)
+                    finally:
+                        self._pinned_bg_time_s = time.perf_counter() - tb0
+                        self._pinned_ready.set()
+
+                self._pinned_thread = threading.Thread(target=_bg_fill_pinned, name="pinned-cold-loader", daemon=True)
+                self._pinned_thread.start()
+            else:
+                _fill_pinned_slab_from_file(self._pinned_slab, pin_file, pin_bytes)
+                self._pinned_ready.set()
+            t_pin_s = time.perf_counter() - t_pin0
 
         # 6. Zero-copy slice all backbone, pre-W4 HC, BF16 router, Native, Pinned, and W2 views!
         t_slice0 = time.perf_counter()
@@ -1244,26 +1471,48 @@ class FastQwen4Loader:
             il = int(nm["layer"])
             proj = str(nm["proj"])
             stride = int(nm["stride"])
-            n_vram = int(nm["n_vram"])
             n_exp = int(nm["n_experts"])
-            nat_off = int(nm["offset"])
-            vram_buf = self._native_slab[nat_off : nat_off + n_vram * stride].view(n_vram, stride)
-            vram_base = nat_base_all + nat_off
-
             pm = pin_map[(il, proj)]
-            n_pin = int(pm["n_pinned"])
-            pin_off = int(pm["offset"])
-            pinned_buf = self._pinned_slab[pin_off : pin_off + n_pin * stride].view(n_pin, stride) if n_pin > 0 else None
-            pin_dev_base = pinned_dev_base_all + pin_off if n_pin > 0 else 0
+            if self._vram_budgeted:
+                lay = self._native_layout[(il, proj)]
+                n_vram = int(lay["n_loaded"])
+                nat_off = int(lay["vram_off"])
+                vram_buf = (
+                    self._native_slab[nat_off : nat_off + n_vram * stride].view(n_vram, stride)
+                    if n_vram > 0 else None
+                )
+                vram_base = nat_base_all + nat_off if n_vram > 0 else 0
+                n_pin_old = int(pm["n_pinned"])
+                n_overflow = int(lay["n_overflow"])
+                n_pin = n_pin_old + n_overflow
+                pin_off = int(lay["pin_off"])
+                pinned_buf = (
+                    self._pinned_slab[pin_off : pin_off + n_pin * stride].view(n_pin, stride)
+                    if n_pin > 0 else None
+                )
+                pin_dev_base = pinned_dev_base_all + pin_off if n_pin > 0 else 0
+                hot_ids = list(hot_ids_by_layer[il][:n_vram])
+                cold_ids = list(pinned_ids_by_layer[il]) + list(hot_ids_by_layer[il][n_vram:])
+            else:
+                n_vram = int(nm["n_vram"])
+                nat_off = int(nm["offset"])
+                vram_buf = self._native_slab[nat_off : nat_off + n_vram * stride].view(n_vram, stride)
+                vram_base = nat_base_all + nat_off
+                n_pin = int(pm["n_pinned"])
+                pin_off = int(pm["offset"])
+                pinned_buf = self._pinned_slab[pin_off : pin_off + n_pin * stride].view(n_pin, stride) if n_pin > 0 else None
+                pin_dev_base = pinned_dev_base_all + pin_off if n_pin > 0 else 0
+                hot_ids = list(hot_ids_by_layer[il])
+                cold_ids = list(pinned_ids_by_layer[il])
 
             ptrs = np.full((n_exp,), vram_base, dtype=np.int64)
             is_vram_cpu = np.zeros((n_exp,), dtype=np.bool_)
             slot_idx_cpu = np.zeros((n_exp,), dtype=np.int32)
-            for slot_i, eid in enumerate(hot_ids_by_layer[il]):
+            for slot_i, eid in enumerate(hot_ids):
                 ptrs[eid] = vram_base + slot_i * stride
                 is_vram_cpu[eid] = True
                 slot_idx_cpu[eid] = slot_i
-            for slot_i, eid in enumerate(pinned_ids_by_layer[il]):
+            for slot_i, eid in enumerate(cold_ids):
                 ptrs[eid] = pin_dev_base + slot_i * stride
                 is_vram_cpu[eid] = False
                 slot_idx_cpu[eid] = slot_i
@@ -1303,11 +1552,23 @@ class FastQwen4Loader:
             layer_ptrs: Dict[str, torch.Tensor] = {}
             for proj in EXPERT_PROJS:
                 ent = w2_emap[(il, proj)]
-                base_p = w2_base_all + int(ent["offset"])
                 stride = int(ent["stride"])
                 ptrs = np.zeros((n_exp,), dtype=np.int64)
-                for slot_i, eid in enumerate(w2_ids):
-                    ptrs[eid] = base_p + slot_i * stride
+                if self._vram_budgeted:
+                    lay = self._w2_layout[(il, proj)]
+                    n_loaded = int(lay["n_loaded"])
+                    n_overflow = int(lay["n_overflow"])
+                    vram_base_w2 = w2_base_all + int(lay["vram_off"]) if n_loaded > 0 else 0
+                    pin_base_w2 = pinned_dev_base_all + int(lay["pin_off"]) if n_overflow > 0 else 0
+                    for slot_i, eid in enumerate(w2_ids):
+                        if slot_i < n_loaded:
+                            ptrs[eid] = vram_base_w2 + slot_i * stride
+                        else:
+                            ptrs[eid] = pin_base_w2 + (slot_i - n_loaded) * stride
+                else:
+                    base_p = w2_base_all + int(ent["offset"])
+                    for slot_i, eid in enumerate(w2_ids):
+                        ptrs[eid] = base_p + slot_i * stride
                 layer_ptrs[proj] = torch.from_numpy(ptrs).to(device=self.device, dtype=torch.int64)
             self.w2_ptr_tables.append(layer_ptrs)
 
@@ -1329,25 +1590,40 @@ class FastQwen4Loader:
             "total_loader_s": round(self.load_time_s, 3),
         }
 
+        if self._vram_budgeted:
+            routed_vram_bytes = int(self._native_slab.numel())
+            w2_vram_bytes = int(self._w2_slab.numel())
+            pinned_ram_bytes = int(self._pinned_slab.numel())
+            n_w2_per_layer = self.n_w2_vram_per_layer
+            n_pinned_per_layer = int(self.meta["n_experts"]) - self.n_native_vram_per_layer - self.n_w2_vram_per_layer
+        else:
+            routed_vram_bytes = int(self.meta["native_total_bytes"])
+            w2_vram_bytes = int(self.meta["w2_total_bytes"])
+            pinned_ram_bytes = int(self.meta["pinned_total_bytes"])
+            n_w2_per_layer = int(self.meta["n_w2"])
+            n_pinned_per_layer = self.n_pinned_experts_per_layer
         self.stats = {
             "load_time_s": round(self.load_time_s, 3),
             "vram_allocated_mb": round(torch.cuda.memory_allocated(self.device) / (1024 ** 2), 1),
             "vram_reserved_mb": round(torch.cuda.memory_reserved(self.device) / (1024 ** 2), 1),
             "backbone_vram_mb": round(int(self.meta["backbone_total_bytes"]) / (1024 ** 2), 1),
-            "routed_vram_mb": round(int(self.meta["native_total_bytes"]) / (1024 ** 2), 1),
-            "w2_vram_mb": round(int(self.meta["w2_total_bytes"]) / (1024 ** 2), 1),
-            "routed_pinned_ram_mb": round(int(self.meta["pinned_total_bytes"]) / (1024 ** 2), 1),
-            "total_pinned_ram_mb": round(int(self.meta["pinned_total_bytes"]) / (1024 ** 2), 1),
-            "n_vram_experts_per_layer": self.n_vram_experts_per_layer,
-            "n_w2_experts_per_layer": int(self.meta["n_w2"]),
-            "n_pinned_experts_per_layer": self.n_pinned_experts_per_layer,
+            "routed_vram_mb": round(routed_vram_bytes / (1024 ** 2), 1),
+            "w2_vram_mb": round(w2_vram_bytes / (1024 ** 2), 1),
+            "routed_pinned_ram_mb": round(pinned_ram_bytes / (1024 ** 2), 1),
+            "total_pinned_ram_mb": round(pinned_ram_bytes / (1024 ** 2), 1),
+            "n_vram_experts_per_layer": self.n_native_vram_per_layer,
+            "n_w2_experts_per_layer": n_w2_per_layer,
+            "n_pinned_experts_per_layer": n_pinned_per_layer,
+            "vram_budgeted": self._vram_budgeted,
             "num_trunk_layers": self.num_trunk_layers,
             "ssd_engram_available": self.engram.available,
             "vocab_size": self.tokenizer.vocab_size,
         }
         if self.verbose:
+            n_vram_total_per_layer = self.n_native_vram_per_layer + n_w2_per_layer
             print(
-                f"[FastQwen4Loader] Loaded 208/256 VRAM + 48/256 Pinned in {self.load_time_s:.2f}s "
+                f"[FastQwen4Loader] Loaded {n_vram_total_per_layer}/256 VRAM + {n_pinned_per_layer}/256 Pinned "
+                f"in {self.load_time_s:.2f}s "
                 f"(tok={t_tok_s:.2f}s, bb={t_bb_s:.2f}s, nat={t_nat_s:.2f}s, w2={t_w2_s:.2f}s, "
                 f"pin={t_pin_s:.2f}s, ptrs={t_slice_s:.2f}s) | "
                 f"VRAM={self.stats['vram_allocated_mb']/1024:.3f} GiB | Pin={self.stats['total_pinned_ram_mb']/1024:.3f} GiB",
@@ -1490,10 +1766,11 @@ class FastQwen4Wave25Engine:
 
         self.w2_tier_stats = {
             "w2_group_size": self.w2_group_size,
-            "native_vram_per_layer": loader.n_vram_experts_per_layer,
-            "w2_vram_per_layer": int(loader.meta["n_w2"]),
-            "total_vram_per_layer": loader.n_vram_experts_per_layer + int(loader.meta["n_w2"]),
-            "pinned_per_layer": loader.n_pinned_experts_per_layer,
+            "native_vram_per_layer": loader.n_native_vram_per_layer,
+            "w2_vram_per_layer": loader.n_w2_vram_per_layer,
+            "total_vram_per_layer": loader.n_native_vram_per_layer + loader.n_w2_vram_per_layer,
+            "pinned_per_layer": int(loader.meta["n_experts"]) - loader.n_native_vram_per_layer - loader.n_w2_vram_per_layer,
+            "vram_budgeted": loader._vram_budgeted,
             "w2_vram_gb": round(int(loader.meta["w2_total_bytes"]) / (1024 ** 3), 3),
             "combined_vram_hit_rate": float(loader.meta["combined_vram_hit_rate"]),
         }
@@ -1923,14 +2200,14 @@ class FastQwen4Wave25Engine:
 
 
 def load_tok_file(path: str | Path) -> List[int]:
-    """Load comma- or whitespace-separated token IDs from `E:\\strata_bench\\prompts\\*.tok`."""
+    """Load comma- or whitespace-separated token IDs from a `.tok` text file."""
     raw = Path(path).read_text(encoding="utf-8").strip()
     return [int(x) for x in re.split(r"[,\s]+", raw) if x]
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Wave 25 Flat-Binary Fast Cache Builder & Cold-Load Tester")
-    parser.add_argument("--build", action="store_true", help="Build flat-binary snapshot cache under E:\\models\\qwen4_fast_cache\\")
+    parser.add_argument("--build", action="store_true", help="Build flat-binary snapshot cache under --cache-dir")
     parser.add_argument("--meta-only", action="store_true", help="Only write snapshot_meta.json reusing existing .bin slabs")
     parser.add_argument("--cache-dir", type=str, default=DEFAULT_FAST_CACHE_DIR)
     parser.add_argument("--w2-bin", type=str, default=DEFAULT_W2_208_BIN)
@@ -1938,7 +2215,7 @@ if __name__ == "__main__":
     if args.build or args.meta_only:
         build_fast_cache(cache_dir=args.cache_dir, w2_bin_path=args.w2_bin, meta_only=args.meta_only, verbose=True)
     else:
-        print("Use --build to create the flat-binary snapshot cache under E:\\models\\qwen4_fast_cache\\.")
+        print(f"Use --build to create the flat-binary snapshot cache under {DEFAULT_FAST_CACHE_DIR}.")
 
 
 __all__ = [

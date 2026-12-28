@@ -95,3 +95,26 @@ Every single hardware-specific constant in `ult` is localized to these **4 place
 3. **Set `compute_XY`** in `inference/cuda_runtime.py:22` to match your GPU (e.g. `compute_89` for RTX 40xx, `compute_120` for RTX 50xx, `compute_80` for A100).
 4. **Raise L2 Persistence Cap** in `inference/cuda_runtime.py:543` to your GPU's L2 size (`32–96 MB` on 40xx/50xx).
 5. **Raise `vram_expert_budget_gb`** for Qwen4 (`11.0` on 16 GB, `18.0` on 24 GB+) so all `256/256` experts live natively in VRAM.
+
+---
+
+## 4. Linux + Pascal (`sm_61` / GTX 1080 8 GB) Support
+
+`ult` now builds and runs natively on Linux with Pascal GPUs (`sm_61`, e.g. GTX 1080 8 GB), using `scripts/build_aot.sh` with CMake presets `linux-sm61` / `linux-sm86` (or `ULT_CUDA_ARCH=61`). No Ampere-only instruction is required.
+
+### Supported on `sm_61`
+- **DP4A quantized GEMV / prefill**: `Q4_K`, `Q6_K_SoA`, `Q8_0` KV cache, `Q8_1` activations (`__dp4a` is native on `sm_61`).
+- **Runtime features**: SWA power-of-2 KV ring, `CUDAGraph` capture/replay, fused RMSNorm/RoPE, `Ult-Pulse` speculative verification at `M=4/8/16`, and atomic-last-CTA fused LM head.
+- **CPU AVX2+FMA pool** (`csrc/cpu/avx2_quant_gemv.cpp`) and **POSIX `ult_serve`** HTTP/OpenAI gateway (loopback-only by default).
+- **Dynamic loading**: Rust `cuda_driver.rs` loads `libcuda.so.1` via `dlopen`; `ult_aot.rs` loads `libult_kernels.so` (searches `build/bin` and `build/lib`). Python SDK resolves `libult_kernels.so` from `build/bin/` or `build/lib/`.
+
+### Disabled on `sm_61` (guarded by `ULT_HAS_AMPERE_MMA` / `ULT_HAS_CP_ASYNC` / `ULT_HAS_FAST_FP16_MATH`)
+- `HMMA` / `IMMA` tensor-core paths (`m16n8k32`, `ldmatrix`, `tcb_m16`).
+- `cp.async.cg.shared.global` (staged via `ldg` → registers → `sts` instead).
+- `redux.sync` warp reductions (replaced by shuffle shims).
+- `> 48 KiB` shared memory / `100 KiB` opt-in carveout and `sm_80+` L2 persistence features (`.cs` streaming cutoffs use the runtime 2 MiB L2 budget).
+
+### Pascal tuning notes (`GTX 1080 8 GB`)
+- **L2 = 2 MiB**: streaming cache hints and L2 pinning cap at `2 MiB` (vs `3 MiB` on RTX 3060); keep `kPrefillChunk` small (`512–1024`) to stay VRAM-safe on 8 GB.
+- **20 SMs**: grid/split counts scale from runtime `caps.num_sms` (e.g. attention splits and GEMV CTA counts) instead of hardcoded 28-SM multiples.
+- **FP32 vs FP16x2**: GP104 has a 1:64 FP16x2 throughput ratio, so `sm_61` paths unpack and accumulate in **FP32** (`!ULT_HAS_FAST_FP16_MATH`) rather than using `__hsub2`/`__hmul2`; expect lower throughput than Ampere but identical DP4A/FP32 numerics.

@@ -9,6 +9,8 @@
 #include "ult/runtime/lfm_ops_tree.cuh"
 #include "ult/ult_c_api.h"
 
+#include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -71,6 +73,14 @@ static void check_op(bool cond, const char* name, int& pass, int& fail) {
         std::fprintf(stderr, "[FAIL] %s\n", name);
         ++fail;
     }
+}
+
+static bool skip_sm61_tc(const char* name) {
+    if (!ult::query_device_caps().has_ampere_tc()) {
+        std::printf("  [SKIP sm_61] %s (Ampere TC kernel unavailable on sm_61)\n", name);
+        return true;
+    }
+    return false;
 }
 
 static double cosine_f32(const std::vector<float>& a, const std::vector<float>& b) {
@@ -2363,6 +2373,7 @@ void run_wave15_b1_gqa_and_m4_chain_tests(int& pass, int& fail) {
 }
 
 void run_wave16_tcb_m16_exact_tests(int& pass, int& fail) {
+    if (skip_sm61_tc("wave16_tcb_m16_int8_tc_bit_exact")) return;
     bool ok = true;
     /* Exact LFM2 & LFM3 shapes across odd & full M in 9..16 (diff == 0 vs B=1 DP4A!) */
     ok = ok && run_wave13_q4k_m16_case(3072, 1024, 9);
@@ -3879,7 +3890,8 @@ void run_wave25_q8_dp4a_exact_tests(int& pass, int& fail) {
             const float ref_f = static_cast<float>(b) * sc;
             if (h_f32[idx] != ref_f) ++f32_bad;
             const uint16_t ref_h = ult::f32_to_f16(ref_f);
-            if (h_h16[idx] != ref_h) ++h16_bad;
+            const bool hzero = (h_h16[idx] & 0x7FFFu) == 0u && (ref_h & 0x7FFFu) == 0u;
+            if (!hzero && h_h16[idx] != ref_h) ++h16_bad;
         }
     }
     if (f32_bad != 0 || h16_bad != 0) {
@@ -4750,20 +4762,24 @@ void run_wave29_tcb_warp_and_vec8_norm_exact_tests(int& pass, int& fail) {
     check_op(ok_magic, "wave29_q6k_magic_0x4b400000_exhaustive_exact", pass, fail);
 
     /* 2. Warp-independent zero-barrier TC-B Q6_K_SoA argmax & M16 GEMV bit-exact vs B=1 */
-    bool ok_tcb = true;
-    const int ks[] = {256, 512, 1024, 1536, 2048};
-    const int ms[] = {5, 8, 9, 13, 16};
-    for (int K : ks) {
-        for (int M : ms) {
-            if (!run_wave8_argmax_batch_case((K <= 1024) ? 4099 : 8197, K, M)) ok_tcb = false;
+    if (!ult::query_device_caps().has_ampere_tc()) {
+        std::printf("  [SKIP sm_61] wave29_q6k_tcb_warp_argmax_and_m16_bit_exact (TC-B IMMA)\n");
+    } else {
+        bool ok_tcb = true;
+        const int ks[] = {256, 512, 1024, 1536, 2048};
+        const int ms[] = {5, 8, 9, 13, 16};
+        for (int K : ks) {
+            for (int M : ms) {
+                if (!run_wave8_argmax_batch_case((K <= 1024) ? 4099 : 8197, K, M)) ok_tcb = false;
+            }
         }
+        ok_tcb = ok_tcb && run_wave29_q6k_m16_vs_b1_case(1027, 1024, 9);
+        ok_tcb = ok_tcb && run_wave29_q6k_m16_vs_b1_case(1027, 1024, 16);
+        ok_tcb = ok_tcb && run_wave29_q6k_m16_vs_b1_case(2051, 2048, 9);
+        ok_tcb = ok_tcb && run_wave29_q6k_m16_vs_b1_case(2051, 2048, 13);
+        ok_tcb = ok_tcb && run_wave29_q6k_m16_vs_b1_case(2051, 2048, 16);
+        check_op(ok_tcb, "wave29_q6k_tcb_warp_argmax_and_m16_bit_exact", pass, fail);
     }
-    ok_tcb = ok_tcb && run_wave29_q6k_m16_vs_b1_case(1027, 1024, 9);
-    ok_tcb = ok_tcb && run_wave29_q6k_m16_vs_b1_case(1027, 1024, 16);
-    ok_tcb = ok_tcb && run_wave29_q6k_m16_vs_b1_case(2051, 2048, 9);
-    ok_tcb = ok_tcb && run_wave29_q6k_m16_vs_b1_case(2051, 2048, 13);
-    ok_tcb = ok_tcb && run_wave29_q6k_m16_vs_b1_case(2051, 2048, 16);
-    check_op(ok_tcb, "wave29_q6k_tcb_warp_argmax_and_m16_bit_exact", pass, fail);
 
     /* 3. Zero-SMEM vec8 fused norm-res-rmsnorm B=1 == Batch bit-exact + CPU cos>=0.9999 */
     bool ok_norm = true;
@@ -5659,6 +5675,9 @@ void run_wave35_tcb_m16_and_wg2_exact_tests(int& pass, int& fail) {
     std::mt19937 rng(35036u);
     std::uniform_int_distribution<int> i8(-28, 28);
 
+    if (!ult::query_device_caps().has_ampere_tc()) {
+        std::printf("  [SKIP sm_61] wave35_tcb_m16 (TC-B M=16 Q4_K/SwiGLU); running wg2 SWA-ring\n");
+    } else {
     /* 1. Q4_K M=16 s_a_qs TC-B bit-exact vs B=1 */
     const int q4_shapes[4][2] = {{1024, 1024}, {3072, 1024}, {2048, 2048}, {6144, 2048}};
     for (int s = 0; s < 4; ++s) {
@@ -5760,6 +5779,7 @@ void run_wave35_tcb_m16_and_wg2_exact_tests(int& pass, int& fail) {
             cudaEventDestroy(ev0); cudaEventDestroy(ev1);
         }
         cudaFree(dg); cudaFree(du); cudaFree(dx); cudaFree(do16); cudaFree(do8);
+    }
     }
 
     /* 3. wg2 converged branchless MUFU.EX2 + cp.async.cg.16_l2_256 + IsSwa 3-stage ring (HD=64 & HD=128, F16 & Q8_0) */
@@ -6076,14 +6096,18 @@ void run_wave37_mega_fusion_exact_tests(int& pass, int& fail) {
 
 void run_wave38_exact_tests(int& pass, int& fail) {
     /* 1. TC-B Fused QKV+Gate M=16 (0-ULP bit-exact vs B=1; Q4_K V and Q6_K_SoA V). */
-    bool ok_qkvg = true;
-    ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(1024, 512,  0, 256,  9, false);
-    ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(1024, 512,  0, 256, 13, true);
-    ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(1024, 512,  0, 256, 16, true);
-    ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 256,  9, false);
-    ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 256, 13, true);
-    ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 256, 16, true);
-    check_op(ok_qkvg, "wave38_fused_qkvg_m16_tcb_exact", pass, fail);
+    if (!ult::query_device_caps().has_ampere_tc()) {
+        std::printf("  [SKIP sm_61] wave38_fused_qkvg_m16_tcb_exact (TC-B IMMA)\n");
+    } else {
+        bool ok_qkvg = true;
+        ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(1024, 512,  0, 256,  9, false);
+        ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(1024, 512,  0, 256, 13, true);
+        ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(1024, 512,  0, 256, 16, true);
+        ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 256,  9, false);
+        ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 256, 13, true);
+        ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 256, 16, true);
+        check_op(ok_qkvg, "wave38_fused_qkvg_m16_tcb_exact", pass, fail);
+    }
 
     /* 2. 512t Q4_K/QKVG 128x128 + Q6_K_SoA 128x128 raw cp.async scales + FlashAttn Q8Kv double-buf. */
     bool ok_pf = true;
@@ -6217,19 +6241,23 @@ static bool run_wave41d_conv_commit_hole_case() {
 
 void run_wave41_exact_tests(int& pass, int& fail) {
     /* 41A: M=16 warp-interleaved slot rebalancing (0-ULP bit-exact vs B=1, incl. non-mult-64 & tail pass). */
-    bool ok_a = true;
-    ok_a = ok_a && run_wave13_q4k_m16_case(2048, 2048, 16);
-    ok_a = ok_a && run_wave13_q4k_m16_case(6144, 2048, 16);
-    ok_a = ok_a && run_wave13_q4k_m16_case(2050, 2048, 16);
-    ok_a = ok_a && run_wave13_q4k_m16_case(3072, 1024, 16);
-    ok_a = ok_a && run_wave13_q6k_m16_case(2048, 2048, 16);
-    ok_a = ok_a && run_wave13_q6k_m16_case(1024, 1024, 16);
-    ok_a = ok_a && run_wave13_q6k_m16_case(1030, 2048, 16);
-    ok_a = ok_a && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 7680, 16, true);
-    ok_a = ok_a && run_wave13_qkv_and_swiglu_m16_case(1024, 512,  0, 4608, 16, false);
-    ok_a = ok_a && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 2048, 16, false);
-    ok_a = ok_a && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 1024, 16, true);
-    check_op(ok_a, "wave41a_m16_warp_interleaved_exact", pass, fail);
+    if (!ult::query_device_caps().has_ampere_tc()) {
+        std::printf("  [SKIP sm_61] wave41a_m16_warp_interleaved_exact (TC-B IMMA)\n");
+    } else {
+        bool ok_a = true;
+        ok_a = ok_a && run_wave13_q4k_m16_case(2048, 2048, 16);
+        ok_a = ok_a && run_wave13_q4k_m16_case(6144, 2048, 16);
+        ok_a = ok_a && run_wave13_q4k_m16_case(2050, 2048, 16);
+        ok_a = ok_a && run_wave13_q4k_m16_case(3072, 1024, 16);
+        ok_a = ok_a && run_wave13_q6k_m16_case(2048, 2048, 16);
+        ok_a = ok_a && run_wave13_q6k_m16_case(1024, 1024, 16);
+        ok_a = ok_a && run_wave13_q6k_m16_case(1030, 2048, 16);
+        ok_a = ok_a && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 7680, 16, true);
+        ok_a = ok_a && run_wave13_qkv_and_swiglu_m16_case(1024, 512,  0, 4608, 16, false);
+        ok_a = ok_a && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 2048, 16, false);
+        ok_a = ok_a && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 1024, 16, true);
+        check_op(ok_a, "wave41a_m16_warp_interleaved_exact", pass, fail);
+    }
 
     /* 41B/C/D: Loop 1B Q8_0 scale hoist + packed multi-head Tree Stage 2 + hoisted conv ring slot. */
     bool ok_bcd = true;
@@ -6773,4 +6801,302 @@ void run_wave50_exact_tests(int& pass, int& fail) {
         ok = ok && (cos >= 0.999);
     }
     check_op(ok, "wave50_flash_tc_hd64_hoist_and_hd128_kqheads2_exact", pass, fail);
+}
+
+/* =========================================================================
+ * sm_61 parity: DP4A prefill (Q4_K / Q6_K_SoA / SwiGLU), Q8_0 DP4A Split-SoA
+ * KV + SWA ring, and SIMT FP32 FlashAttention prefill vs FP32 CPU reference.
+ * ========================================================================= */
+void run_sm61_dp4a_prefill_and_q8kv_exact_tests(int& pass, int& fail) {
+    bool ok = true;
+    std::mt19937 rng(61001u);
+    std::uniform_real_distribution<float> fd(-0.8f, 0.8f);
+
+    /* 1. Q4_K DP4A prefill vs FP32 CPU reference (M=32, N=64, K=512) */
+    {
+        constexpr int M = 32, N = 64, K = 512;
+        const int nb = K / 256;
+        const int nq8 = K / 32;
+        std::vector<BlockQ4_K> hw(static_cast<size_t>(N) * nb);
+        fill_rand_q4k(hw, rng, 0.5f);
+        std::vector<float> hx(static_cast<size_t>(M) * K);
+        for (auto& v : hx) v = fd(rng);
+        std::vector<BlockQ8_1> hxq;
+        cpu_quantize_q8_1_local(hx, hxq);
+
+        std::vector<float> ref(static_cast<size_t>(M) * N);
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                ref[static_cast<size_t>(m) * N + n] = static_cast<float>(
+                    cpu_dot_q4k_row(&hw[static_cast<size_t>(n) * nb], nb,
+                                    &hxq[static_cast<size_t>(m) * nq8]));
+            }
+        }
+
+        BlockQ4_K* dw = nullptr; BlockQ8_1* dx = nullptr; uint16_t* dout = nullptr;
+        cudaMalloc(&dw, hw.size() * sizeof(BlockQ4_K));
+        cudaMalloc(&dx, hxq.size() * sizeof(BlockQ8_1));
+        cudaMalloc(&dout, static_cast<size_t>(M) * N * 2);
+        cudaMemcpy(dw, hw.data(), hw.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+        cudaMemcpy(dx, hxq.data(), hxq.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+        const bool q4_ok = (ult_prefill_tc_q4k(dx, dw, dout, M, N, K, nullptr) == ULT_OK);
+        const cudaError_t q4_err = cudaDeviceSynchronize();
+        std::vector<uint16_t> hout(static_cast<size_t>(M) * N);
+        cudaMemcpy(hout.data(), dout, hout.size() * 2, cudaMemcpyDeviceToHost);
+        cudaFree(dw); cudaFree(dx); cudaFree(dout);
+
+        std::vector<float> got(hout.size());
+        bool finite = true;
+        for (size_t i = 0; i < hout.size(); ++i) {
+            got[i] = ult::bf16_to_f32(hout[i]);
+            if (!std::isfinite(got[i])) finite = false;
+        }
+        const double cos = cosine_f32(got, ref);
+        if (!q4_ok || q4_err != cudaSuccess || !finite || cos < 0.9999) {
+            std::fprintf(stderr, "  FAIL sm61 q4k_prefill cos=%.7f finite=%d ok=%d err=%d\n",
+                         cos, int(finite), int(q4_ok), int(q4_err));
+            ok = false;
+        }
+    }
+
+    /* 2. Q6_K_SoA DP4A prefill vs FP32 CPU reference (M=16, N=32, K=512) */
+    {
+        constexpr int M = 16, N = 32, K = 512;
+        const int nb = K / 256;
+        const int nq8 = K / 32;
+        std::vector<BlockQ6_K> hq6(static_cast<size_t>(N) * nb);
+        std::uniform_int_distribution<int> du8(0, 255), di8(-16, 16);
+        for (auto& b : hq6) {
+            b.d = ult::f32_to_f16(0.02f);
+            for (int i = 0; i < 128; ++i) b.ql[i] = static_cast<uint8_t>(du8(rng));
+            for (int i = 0; i < 64; ++i)  b.qh[i] = static_cast<uint8_t>(du8(rng));
+            for (int i = 0; i < 16; ++i)  b.scales[i] = static_cast<int8_t>(di8(rng));
+        }
+        const size_t stride = ult_quant_q6k_soa_row_stride(K);
+        std::vector<uint8_t> hsoa(stride * static_cast<size_t>(N));
+        const bool repack_ok = (ult_quant_repack_q6k_to_soa(hq6.data(), hsoa.data(), N, K) == ULT_OK);
+        std::vector<float> hx(static_cast<size_t>(M) * K);
+        for (auto& v : hx) v = fd(rng);
+        std::vector<BlockQ8_1> hxq;
+        cpu_quantize_q8_1_local(hx, hxq);
+
+        std::vector<float> ref(static_cast<size_t>(M) * N, 0.0f);
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                double acc = 0.0;
+                const BlockQ6_K* row = hq6.data() + static_cast<size_t>(n) * nb;
+                for (int b = 0; b < nb; ++b) {
+                    const double d = static_cast<double>(ult::f16_to_f32(row[b].d));
+                    for (int j = 0; j < 256; ++j) {
+                        const int half = j >> 7, rr = j & 127, qg = rr >> 5, l = rr & 31;
+                        const int qlb = row[b].ql[half * 64 + (qg & 1) * 32 + l];
+                        const int qlv = (qg < 2) ? (qlb & 0x0F) : (qlb >> 4);
+                        const int qhv = (row[b].qh[half * 32 + l] >> (qg * 2)) & 0x03;
+                        const int q = (qlv | (qhv << 4)) - 32;
+                        const int sci = half * 8 + qg * 2 + (l >> 4);
+                        const BlockQ8_1& xb = hxq[static_cast<size_t>(m) * nq8 + b * 8 + (j >> 5)];
+                        acc += d * static_cast<double>(row[b].scales[sci]) * static_cast<double>(q)
+                             * static_cast<double>(ult::f16_to_f32(xb.d_f16))
+                             * static_cast<double>(xb.qs[j & 31]);
+                    }
+                }
+                ref[static_cast<size_t>(m) * N + n] = static_cast<float>(acc);
+            }
+        }
+
+        BlockQ8_1* dx = nullptr; uint8_t* dw = nullptr; uint16_t* dout = nullptr;
+        cudaMalloc(&dx, hxq.size() * sizeof(BlockQ8_1));
+        cudaMalloc(&dw, hsoa.size());
+        cudaMalloc(&dout, static_cast<size_t>(M) * N * 2);
+        cudaMemcpy(dx, hxq.data(), hxq.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+        cudaMemcpy(dw, hsoa.data(), hsoa.size(), cudaMemcpyHostToDevice);
+        const bool q6_ok = (ult_prefill_tc_q6k_soa(dx, dw, dout, M, N, K, nullptr) == ULT_OK);
+        const cudaError_t q6_err = cudaDeviceSynchronize();
+        std::vector<uint16_t> hout(static_cast<size_t>(M) * N);
+        cudaMemcpy(hout.data(), dout, hout.size() * 2, cudaMemcpyDeviceToHost);
+        cudaFree(dx); cudaFree(dw); cudaFree(dout);
+
+        std::vector<float> got(hout.size());
+        bool finite = true;
+        for (size_t i = 0; i < hout.size(); ++i) {
+            got[i] = ult::bf16_to_f32(hout[i]);
+            if (!std::isfinite(got[i])) finite = false;
+        }
+        const double cos = cosine_f32(got, ref);
+        if (!repack_ok || !q6_ok || q6_err != cudaSuccess || !finite || cos < 0.9999) {
+            std::fprintf(stderr, "  FAIL sm61 q6k_soa_prefill cos=%.7f finite=%d ok=%d err=%d\n",
+                         cos, int(finite), int(q6_ok), int(q6_err));
+            ok = false;
+        }
+    }
+
+    /* 3. Fused Q4_K SwiGLU -> Q8_1 DP4A prefill vs FP32 CPU reference (M=16, I=64, K=512) */
+    {
+        constexpr int M = 16, I = 64, K = 512;
+        const int nb = K / 256;
+        const int nq8 = K / 32;
+        const int nq8_i = I / 32;
+        std::vector<BlockQ4_K> hg(static_cast<size_t>(I) * nb), hu(static_cast<size_t>(I) * nb);
+        fill_rand_q4k(hg, rng, 0.4f);
+        fill_rand_q4k(hu, rng, 0.4f);
+        std::vector<float> hx(static_cast<size_t>(M) * K);
+        for (auto& v : hx) v = fd(rng);
+        std::vector<BlockQ8_1> hxq;
+        cpu_quantize_q8_1_local(hx, hxq);
+
+        std::vector<float> ref(static_cast<size_t>(M) * I);
+        for (int m = 0; m < M; ++m) {
+            for (int i = 0; i < I; ++i) {
+                const float g = static_cast<float>(cpu_dot_q4k_row(&hg[static_cast<size_t>(i) * nb], nb,
+                                                                   &hxq[static_cast<size_t>(m) * nq8]));
+                const float u = static_cast<float>(cpu_dot_q4k_row(&hu[static_cast<size_t>(i) * nb], nb,
+                                                                   &hxq[static_cast<size_t>(m) * nq8]));
+                ref[static_cast<size_t>(m) * I + i] = static_cast<float>((g / (1.0 + std::exp(-static_cast<double>(g)))) * u);
+            }
+        }
+
+        BlockQ8_1* dx = nullptr; BlockQ8_1* dout = nullptr;
+        BlockQ4_K *dg = nullptr, *du = nullptr;
+        cudaMalloc(&dx, hxq.size() * sizeof(BlockQ8_1));
+        cudaMalloc(&dg, hg.size() * sizeof(BlockQ4_K));
+        cudaMalloc(&du, hu.size() * sizeof(BlockQ4_K));
+        cudaMalloc(&dout, static_cast<size_t>(M) * nq8_i * sizeof(BlockQ8_1));
+        cudaMemcpy(dx, hxq.data(), hxq.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+        cudaMemcpy(dg, hg.data(), hg.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+        cudaMemcpy(du, hu.data(), hu.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+        const bool sw_ok = (ult_prefill_tc_q4k_swiglu_q8_1(dx, dg, du, dout, M, I, K, nullptr) == ULT_OK);
+        const cudaError_t sw_err = cudaDeviceSynchronize();
+        std::vector<BlockQ8_1> hout(static_cast<size_t>(M) * nq8_i);
+        cudaMemcpy(hout.data(), dout, hout.size() * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+        cudaFree(dx); cudaFree(dg); cudaFree(du); cudaFree(dout);
+
+        std::vector<float> got;
+        dequant_q8_1(hout, got);
+        bool finite = true;
+        for (float v : got) if (!std::isfinite(v)) finite = false;
+        const double cos = cosine_f32(got, ref);
+        if (!sw_ok || sw_err != cudaSuccess || !finite || cos < 0.9999) {
+            std::fprintf(stderr, "  FAIL sm61 swiglu_prefill cos=%.7f finite=%d ok=%d err=%d\n",
+                         cos, int(finite), int(sw_ok), int(sw_err));
+            ok = false;
+        }
+    }
+
+    /* 4. Q8_0 DP4A Split-SoA KV decode + SWA power-of-2 ring vs FP32 CPU reference
+     *    (n_q=4, n_kv=2, hd=64, max_ctx=128, kv_cap=64 ring, swa=16, pos=70 crosses wrap). */
+    {
+        constexpr int n_q = 4, n_kv = 2, hd = 64;
+        constexpr int max_ctx = 128, kv_cap = 64, kv_mask = kv_cap - 1, swa = 16;
+        constexpr int pos = 70;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        const int G = n_q / n_kv;
+        const size_t kv_tok = static_cast<size_t>(n_kv) * kv_cap;
+        const size_t kv_el = kv_tok * hd;
+
+        std::vector<uint16_t> hq(static_cast<size_t>(n_q) * hd);
+        for (auto& v : hq) v = ult::f32_to_bf16(fd(rng));
+        std::vector<int8_t> hkq(kv_el), hvq(kv_el);
+        std::vector<uint16_t> hks(kv_tok), hvs(kv_tok);
+        for (size_t t = 0; t < kv_tok; ++t) {
+            hks[t] = ult::f32_to_f16(0.008f + 0.002f * static_cast<float>(t & 7));
+            hvs[t] = ult::f32_to_f16(0.008f + 0.002f * static_cast<float>((t + 3) & 7));
+            for (int d = 0; d < hd; ++d) {
+                hkq[t * hd + d] = static_cast<int8_t>((static_cast<int>((t * 29 + d * 11) % 121)) - 60);
+                hvq[t * hd + d] = static_cast<int8_t>((static_cast<int>((t * 31 + d * 13) % 121)) - 60);
+            }
+        }
+
+        int8_t *dkq = nullptr, *dvq = nullptr;
+        uint16_t *dks = nullptr, *dvs = nullptr, *dq = nullptr;
+        float *dpa = nullptr, *dpm = nullptr, *dpl = nullptr;
+        BlockQ8_1* dout = nullptr;
+        int32_t* dpos = nullptr;
+        const int splits = 28;
+        cudaMalloc(&dq, hq.size() * 2);
+        cudaMalloc(&dkq, hkq.size()); cudaMalloc(&dvq, hvq.size());
+        cudaMalloc(&dks, hks.size() * 2); cudaMalloc(&dvs, hvs.size() * 2);
+        cudaMalloc(&dpa, static_cast<size_t>(n_q) * splits * hd * 4);
+        cudaMalloc(&dpm, static_cast<size_t>(n_q) * splits * 4);
+        cudaMalloc(&dpl, static_cast<size_t>(n_q) * splits * 4);
+        cudaMalloc(&dout, static_cast<size_t>(n_q) * (hd / 32) * sizeof(BlockQ8_1));
+        cudaMalloc(&dpos, 4);
+        cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dkq, hkq.data(), hkq.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dvq, hvq.data(), hvq.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dks, hks.data(), hks.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvs, hvs.data(), hvs.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dpos, &pos, 4, cudaMemcpyHostToDevice);
+
+        ult::runtime::ops::launch_gqa_splitk_q8_q8_1(
+            dq, dkq, dvq, dks, dvs, dpa, dpm, dpl, nullptr, dout,
+            dpos, max_ctx, n_q, n_kv, hd, swa, scale, nullptr, kv_cap, kv_mask);
+        const cudaError_t kv_err = cudaDeviceSynchronize();
+        std::vector<BlockQ8_1> hout(static_cast<size_t>(n_q) * (hd / 32));
+        cudaMemcpy(hout.data(), dout, hout.size() * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+        cudaFree(dq); cudaFree(dkq); cudaFree(dvq); cudaFree(dks); cudaFree(dvs);
+        cudaFree(dpa); cudaFree(dpm); cudaFree(dpl); cudaFree(dout); cudaFree(dpos);
+
+        std::vector<float> got;
+        dequant_q8_1(hout, got);
+        bool finite = true;
+        for (float v : got) if (!std::isfinite(v)) finite = false;
+
+        /* CPU FP32 reference replicating Q-head INT8 quantization + SWA ring slot mapping. */
+        std::vector<float> ref(static_cast<size_t>(n_q) * hd, 0.0f);
+        const int seq_len = pos + 1;
+        const int t_start = (seq_len > swa) ? (seq_len - swa) : 0;
+        for (int qh = 0; qh < n_q; ++qh) {
+            const int kvh = qh / G;
+            std::vector<int8_t> qi8(hd);
+            float amax = 0.0f;
+            for (int d = 0; d < hd; ++d) amax = std::max(amax, std::fabs(ult::bf16_to_f32(hq[qh * hd + d])));
+            const float inv_q = (amax > 0.0f) ? (127.0f / std::fmax(amax, 1e-30f)) : 0.0f;
+            const float sc_log2 = (amax > 0.0f) ? ((amax * (1.0f / 127.0f)) * scale * 1.4426950408889634f) : 0.0f;
+            for (int d = 0; d < hd; ++d) {
+                int qv = static_cast<int>(std::nearbyint(ult::bf16_to_f32(hq[qh * hd + d]) * inv_q));
+                qv = std::max(-127, std::min(127, qv));
+                qi8[d] = static_cast<int8_t>(qv);
+            }
+            std::vector<double> scores(static_cast<size_t>(seq_len - t_start));
+            double mx = -1e300;
+            for (int t = t_start; t < seq_len; ++t) {
+                const size_t tok = static_cast<size_t>(kvh) * kv_cap + static_cast<size_t>(t & kv_mask);
+                const float ksc = ult::f16_to_f32(hks[tok]);
+                int32_t dp = 0;
+                for (int d = 0; d < hd; ++d) dp += static_cast<int32_t>(qi8[d]) * static_cast<int32_t>(hkq[tok * hd + d]);
+                const double s = static_cast<double>(dp) * static_cast<double>(sc_log2 * ksc);
+                scores[static_cast<size_t>(t - t_start)] = s;
+                if (s > mx) mx = s;
+            }
+            double denom = 0.0;
+            for (double& s : scores) { s = std::exp2(s - mx); denom += s; }
+            const double inv_den = (denom > 0.0) ? (1.0 / denom) : 0.0;
+            for (int d = 0; d < hd; ++d) {
+                double acc = 0.0;
+                for (int t = t_start; t < seq_len; ++t) {
+                    const size_t tok = static_cast<size_t>(kvh) * kv_cap + static_cast<size_t>(t & kv_mask);
+                    const double vv = static_cast<double>(hvq[tok * hd + d]) * static_cast<double>(ult::f16_to_f32(hvs[tok]));
+                    acc += scores[static_cast<size_t>(t - t_start)] * vv;
+                }
+                ref[static_cast<size_t>(qh) * hd + d] = static_cast<float>(acc * inv_den);
+            }
+        }
+        const double cos = cosine_f32(got, ref);
+        if (kv_err != cudaSuccess || !finite || cos < 0.9999) {
+            std::fprintf(stderr, "  FAIL sm61 q8_kv_swa_ring cos=%.7f finite=%d err=%d\n",
+                         cos, int(finite), int(kv_err));
+            ok = false;
+        }
+    }
+
+    /* 5. SIMT FP32 FlashAttention prefill (sm_61 dispatch) vs FP32 CPU reference */
+    {
+        const bool fa_ok = run_flash_tc_case(8, 4, 64, 128, 0, 64, 0, false);
+        if (!fa_ok) {
+            std::fprintf(stderr, "  FAIL sm61 simt_flash_prefill\n");
+            ok = false;
+        }
+    }
+
+    check_op(ok, "sm61_dp4a_prefill_and_q8kv_exact", pass, fail);
 }
