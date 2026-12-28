@@ -15,7 +15,7 @@
 
 namespace ult {
 
-const DeviceCaps& query_device_caps(int device) {
+ULT_API const DeviceCaps& query_device_caps(int device) {
     constexpr int kMaxDevices = 64;
     struct CacheEntry {
         std::once_flag once;
@@ -56,6 +56,15 @@ const DeviceCaps& query_device_caps(int device) {
         }
     });
     return entry.caps;
+}
+
+ULT_API const DeviceCaps& current_device_caps() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return query_device_caps(0);
+    }
+    return query_device_caps(dev);
 }
 
 } /* namespace ult */

@@ -4774,7 +4774,7 @@ void prefill_tc_q6k_soa_128x128_sk_kernel(
  * sm_61 (Pascal) DP4A batched prefill fallback kernels.
  *   - Tiled over M (BM=16) and N (BN=32), <= 16 KiB static SMEM/CTA.
  *   - Reuses Q8_1 activations staged per K=256 super-block in SMEM + __dp4a.
- *   - Compiled for all device architectures; dispatched at runtime when !has_ampere_tc().
+ *   - Compiled for all device architectures; dispatched at runtime when !can_use_ampere_tc().
  * ========================================================================= */
 
 constexpr int kDp4aBM      = 16;
@@ -4920,6 +4920,16 @@ __device__ __forceinline__ void dp4a_stage_a_superblock(
     }
 }
 
+__device__ __forceinline__ uint32_t dp4a_load_u32_unaligned(const void* ptr) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    if ((addr & 3u) == 0u) return __ldg(static_cast<const uint32_t*>(ptr));
+    const uint8_t* p = static_cast<const uint8_t*>(ptr);
+    return static_cast<uint32_t>(__ldg(p + 0)) |
+           (static_cast<uint32_t>(__ldg(p + 1)) << 8) |
+           (static_cast<uint32_t>(__ldg(p + 2)) << 16) |
+           (static_cast<uint32_t>(__ldg(p + 3)) << 24);
+}
+
 __device__ __forceinline__ void dp4a_stage_q4k_superblock(
     BlockQ4_K (&sm_b)[kDp4aBN],
     const BlockQ4_K* __restrict__ weights,
@@ -4933,7 +4943,11 @@ __device__ __forceinline__ void dp4a_stage_q4k_superblock(
         uint32_t* dst = reinterpret_cast<uint32_t*>(&sm_b[r]);
         if (gn < N) {
             const BlockQ4_K* blk = weights + static_cast<int64_t>(gn) * n_blocks + b;
-            dst[wd] = __ldg(reinterpret_cast<const uint32_t*>(blk) + wd);
+            if ((reinterpret_cast<uintptr_t>(blk) & 3u) == 0u) {
+                dst[wd] = __ldg(reinterpret_cast<const uint32_t*>(blk) + wd);
+            } else {
+                dst[wd] = dp4a_load_u32_unaligned(reinterpret_cast<const uint8_t*>(blk) + wd * 4);
+            }
         } else {
             dst[wd] = 0u;
         }
@@ -5230,11 +5244,11 @@ inline ult_status_t err_to_status(cudaError_t err) {
 }
 
 inline bool is_ampere_or_newer() {
-    return ult::query_device_caps().has_ampere_tc();
+    return ult::can_use_ampere_tc();
 }
 
 inline int device_sm_count() {
-    const int sms = ult::query_device_caps().num_sms;
+    const int sms = ult::current_device_caps().num_sms;
     return (sms > 0) ? sms : 0;
 }
 
@@ -5324,7 +5338,7 @@ inline constexpr size_t q6k_soa_128x128_smem_bytes() {
 /* Unlock 100 KiB SMEM carveout on sm_86 so 31-82 KiB TC CTAs hit 1-3 CTAs/SM! */
 template <int Tag, typename KernelFn>
 inline void enable_max_smem_carveout_once_tc(KernelFn fn, size_t dyn_smem_bytes = 0) {
-    const ult::DeviceCaps& caps = ult::query_device_caps();
+    const ult::DeviceCaps& caps = ult::current_device_caps();
     /* sm_61 / Pascal: max SMEM/CTA is 48 KiB; never request a >48 KiB carveout. */
     if (caps.max_smem_per_block_optin <= 49152) return;
     thread_local int cached_dev = -1;
@@ -5363,7 +5377,7 @@ ULT_API ult_status_t ult_prefill_tc_q4k(
     if (!activations || !weights || !out_bf16) return ULT_ERR_INVALID_ARG;
     if (M <= 0 || N <= 0 || K <= 0 || (K & 255) != 0) return ULT_ERR_INVALID_ARG;
 #if !defined(__CUDA_ARCH__) || !ULT_HAS_AMPERE_MMA
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         const cudaStream_t st = static_cast<cudaStream_t>(stream);
         const int64_t gx64 = (static_cast<int64_t>(N) + 31) / 32;
         const int64_t gy64 = (static_cast<int64_t>(M) + 15) / 16;
@@ -5374,7 +5388,7 @@ ULT_API ult_status_t ult_prefill_tc_q4k(
     }
 #endif
 #if !defined(__CUDA_ARCH__) || ULT_HAS_AMPERE_MMA
-    if (!ult::query_device_caps().has_ampere_tc()) return ULT_ERR_UNSUPPORTED;
+    if (!ult::can_use_ampere_tc()) return ULT_ERR_UNSUPPORTED;
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const bool aligned16 = (((reinterpret_cast<uintptr_t>(activations) | reinterpret_cast<uintptr_t>(weights)) & 15u) == 0u);
     if (ult::quant::tc::use_bm32(M, N)) {
@@ -5436,7 +5450,7 @@ ULT_API ult_status_t ult_prefill_tc_q6k_soa(
     if (M <= 0 || N <= 0 || K <= 0 || (K & 255) != 0) return ULT_ERR_INVALID_ARG;
     if ((reinterpret_cast<uintptr_t>(weights_soa) & 15u) != 0u) return ULT_ERR_INVALID_ARG;
 #if !defined(__CUDA_ARCH__) || !ULT_HAS_AMPERE_MMA
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         const cudaStream_t st = static_cast<cudaStream_t>(stream);
         const size_t row_stride = ult_quant_q6k_soa_row_stride(K);
         if (row_stride == 0) return ULT_ERR_INVALID_ARG;
@@ -5449,7 +5463,7 @@ ULT_API ult_status_t ult_prefill_tc_q6k_soa(
     }
 #endif
 #if !defined(__CUDA_ARCH__) || ULT_HAS_AMPERE_MMA
-    if (!ult::query_device_caps().has_ampere_tc()) return ULT_ERR_UNSUPPORTED;
+    if (!ult::can_use_ampere_tc()) return ULT_ERR_UNSUPPORTED;
     const size_t row_stride = ult_quant_q6k_soa_row_stride(K);
     if (row_stride == 0) return ULT_ERR_INVALID_ARG;
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
@@ -5516,7 +5530,7 @@ ULT_API ult_status_t ult_prefill_tc_q4k_sk(
     if (M <= 0 || N <= 0 || K <= 0 || (K & 255) != 0) return ULT_ERR_INVALID_ARG;
     if (((reinterpret_cast<uintptr_t>(sk_partial) & 15u) != 0u)) return ULT_ERR_INVALID_ARG;
 #if !defined(__CUDA_ARCH__) || !ULT_HAS_AMPERE_MMA
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         return ult_prefill_tc_q4k(activations, weights, out_bf16, M, N, K, stream);
     }
 #endif
@@ -5589,7 +5603,7 @@ ULT_API ult_status_t ult_prefill_tc_q6k_soa_sk(
     if (M <= 0 || N <= 0 || K <= 0 || (K & 255) != 0) return ULT_ERR_INVALID_ARG;
     if (((reinterpret_cast<uintptr_t>(weights_soa) | reinterpret_cast<uintptr_t>(sk_partial)) & 15u) != 0u) return ULT_ERR_INVALID_ARG;
 #if !defined(__CUDA_ARCH__) || !ULT_HAS_AMPERE_MMA
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         return ult_prefill_tc_q6k_soa(activations, weights_soa, out_bf16, M, N, K, stream);
     }
 #endif
@@ -5638,7 +5652,7 @@ ULT_API ult_status_t ult_prefill_tc_q4k_swiglu_q8_1(
     if (!activations || !w_gate || !w_up || !out_q8) return ULT_ERR_INVALID_ARG;
     if (M <= 0 || I <= 0 || (I & 31) != 0 || K <= 0 || (K & 255) != 0) return ULT_ERR_INVALID_ARG;
 #if !defined(__CUDA_ARCH__) || !ULT_HAS_AMPERE_MMA
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         const cudaStream_t st = static_cast<cudaStream_t>(stream);
         const int64_t gx64 = static_cast<int64_t>(I) / 32;
         const int64_t gy64 = (static_cast<int64_t>(M) + 15) / 16;
@@ -5649,7 +5663,7 @@ ULT_API ult_status_t ult_prefill_tc_q4k_swiglu_q8_1(
     }
 #endif
 #if !defined(__CUDA_ARCH__) || ULT_HAS_AMPERE_MMA
-    if (!ult::query_device_caps().has_ampere_tc()) return ULT_ERR_UNSUPPORTED;
+    if (!ult::can_use_ampere_tc()) return ULT_ERR_UNSUPPORTED;
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const bool aligned16 = (((reinterpret_cast<uintptr_t>(activations) |
                               reinterpret_cast<uintptr_t>(w_gate) |
@@ -5717,7 +5731,7 @@ ULT_API ult_status_t ult_prefill_tc_q4k_swiglu_q8_1_sk(
     if (M <= 0 || I <= 0 || (I & 31) != 0 || K <= 0 || (K & 255) != 0) return ULT_ERR_INVALID_ARG;
     if (((reinterpret_cast<uintptr_t>(sk_partial) & 15u) != 0u)) return ULT_ERR_INVALID_ARG;
 #if !defined(__CUDA_ARCH__) || !ULT_HAS_AMPERE_MMA
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         return ult_prefill_tc_q4k_swiglu_q8_1(activations, w_gate, w_up, out_q8, M, I, K, stream);
     }
 #endif
@@ -5780,7 +5794,7 @@ ULT_API ult_status_t ult_prefill_tc_q4k_qkv_gate(
     if (wv_opt && !out_v_opt) return ULT_ERR_INVALID_ARG;
     if (wgate_opt && (!out_gate_opt || dim_gate <= 0)) return ULT_ERR_INVALID_ARG;
 #if !defined(__CUDA_ARCH__) || !ULT_HAS_AMPERE_MMA
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         const cudaStream_t st = static_cast<cudaStream_t>(stream);
         const int64_t tq64 = (static_cast<int64_t>(dim_q) + 31) / 32;
         const int64_t tk64 = (static_cast<int64_t>(dim_kv) + 31) / 32;
@@ -5796,7 +5810,7 @@ ULT_API ult_status_t ult_prefill_tc_q4k_qkv_gate(
     }
 #endif
 #if !defined(__CUDA_ARCH__) || ULT_HAS_AMPERE_MMA
-    if (!ult::query_device_caps().has_ampere_tc()) return ULT_ERR_UNSUPPORTED;
+    if (!ult::can_use_ampere_tc()) return ULT_ERR_UNSUPPORTED;
     const int64_t tq64 = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(dim_q), 64);
     const int64_t tk64 = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(dim_kv), 64);
     const int64_t tv64 = wv_opt ? ult::quant::tc::ceil_div_i64(static_cast<int64_t>(dim_kv), 64) : 0;
@@ -5925,7 +5939,7 @@ ULT_API ult_status_t ult_prefill_tc_q4k_qkv_gate_sk(
                                            M, dim_q, dim_kv, dim_gate, K, stream);
     }
 #if !defined(__CUDA_ARCH__) || !ULT_HAS_AMPERE_MMA
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         return ult_prefill_tc_q4k_qkv_gate(activations, wq, wk, wv_opt, wgate_opt, out_q, out_k, out_v_opt, out_gate_opt, M, dim_q, dim_kv, dim_gate, K, stream);
     }
 #endif

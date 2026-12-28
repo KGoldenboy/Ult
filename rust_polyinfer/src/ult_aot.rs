@@ -484,6 +484,39 @@ impl UltAotLib {
 mod tests {
     use super::*;
 
+    fn default_aot_lib_present() -> bool {
+        let lib_name = AOT_LIB_NAME;
+        let manifest_build = Path::new(env!("CARGO_MANIFEST_DIR")).join("../build");
+        [
+            PathBuf::from("../build/bin").join(lib_name),
+            PathBuf::from("../build/lib").join(lib_name),
+            PathBuf::from("./").join(lib_name),
+            manifest_build.join("bin").join(lib_name),
+            manifest_build.join("lib").join(lib_name),
+        ]
+        .iter()
+        .any(|p| p.exists())
+    }
+
+    fn load_runtime_test_lib() -> Option<UltAotLib> {
+        let strict = env::var_os("ULT_LIB_PATH").is_some()
+            || env::var("ULT_RUN_RUNTIME_TESTS").as_deref() == Ok("1");
+        let loaded = match env::var("ULT_LIB_PATH") {
+            Ok(p) if !p.trim().is_empty() => UltAotLib::load_from_path(Path::new(p.trim())),
+            _ => UltAotLib::load(),
+        };
+        match loaded {
+            Ok(lib) => Some(lib),
+            Err(e) => {
+                if strict || default_aot_lib_present() {
+                    panic!("failed to load ult_kernels for runtime test: {}", e);
+                }
+                eprintln!("skipping runtime test (ult_kernels library not built): {}", e);
+                None
+            }
+        }
+    }
+
     #[test]
     fn test_device_info_abi_layout() {
         // 5 * i32 (20B) + 4B pad + 2 * usize (16B) + [u8; 256] = 296 bytes on 64-bit targets.
@@ -493,12 +526,9 @@ mod tests {
 
     #[test]
     fn test_ult_aot_load_version_and_device_info() {
-        let lib = match UltAotLib::load() {
-            Ok(lib) => lib,
-            Err(e) => {
-                eprintln!("skipping runtime test: {}", e);
-                return;
-            }
+        let lib = match load_runtime_test_lib() {
+            Some(lib) => lib,
+            None => return,
         };
 
         let ver = lib.version();
@@ -523,12 +553,9 @@ mod tests {
 
     #[test]
     fn test_ult_aot_rmsnorm_bf16_invalid_args() {
-        let lib = match UltAotLib::load() {
-            Ok(lib) => lib,
-            Err(e) => {
-                eprintln!("skipping runtime test: {}", e);
-                return;
-            }
+        let lib = match load_runtime_test_lib() {
+            Some(lib) => lib,
+            None => return,
         };
         let err = unsafe {
             lib.rmsnorm_bf16(0, 0, 0, 1, 2048, 1e-6, std::ptr::null_mut())
@@ -539,12 +566,9 @@ mod tests {
 
     #[test]
     fn test_ult_aot_phase2_symbols_resolved() {
-        let lib = match UltAotLib::load() {
-            Ok(lib) => lib,
-            Err(e) => {
-                eprintln!("skipping runtime test: {}", e);
-                return;
-            }
+        let lib = match load_runtime_test_lib() {
+            Some(lib) => lib,
+            None => return,
         };
         assert!(
             lib.has_phase2_fused_symbols(),

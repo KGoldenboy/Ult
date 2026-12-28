@@ -14,6 +14,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -235,16 +236,17 @@ bool HttpServer::start() {
     std::fflush(stdout);
 
     while (!stop_requested_.load(std::memory_order_relaxed)) {
+#ifdef _WIN32
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(ls, &rfds);
         timeval tv{};
         tv.tv_sec = 0;
         tv.tv_usec = 250000; /* 250 ms poll for clean async-signal-safe shutdown */
-#ifdef _WIN32
         const int sel = ::select(0, &rfds, nullptr, nullptr, &tv);
 #else
-        const int sel = ::select(ls + 1, &rfds, nullptr, nullptr, &tv);
+        struct pollfd pfd{ls, POLLIN, 0};
+        const int sel = ::poll(&pfd, 1, 250); /* 250 ms poll; no FD_SETSIZE cap */
 #endif
         if (sel <= 0) continue;
         SocketHandle cs = ::accept(ls, nullptr, nullptr);

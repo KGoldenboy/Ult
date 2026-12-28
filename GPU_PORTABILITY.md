@@ -107,6 +107,7 @@ Every single hardware-specific constant in `ult` is localized to these **4 place
 - **Runtime features**: SWA power-of-2 KV ring, `CUDAGraph` capture/replay, fused RMSNorm/RoPE, `Ult-Pulse` speculative verification at `M=4/8/16`, and atomic-last-CTA fused LM head.
 - **CPU AVX2+FMA pool** (`csrc/cpu/avx2_quant_gemv.cpp`) and **POSIX `ult_serve`** HTTP/OpenAI gateway (loopback-only by default).
 - **Dynamic loading**: Rust `cuda_driver.rs` loads `libcuda.so.1` via `dlopen`; `ult_aot.rs` loads `libult_kernels.so` (searches `build/bin` and `build/lib`). Python SDK resolves `libult_kernels.so` from `build/bin/` or `build/lib/`.
+- **Rust `rust_polyinfer --model qwen4` is Windows-only**: Qwen4 direct expert I/O uses Win32 unbuffered direct reads (`CreateFileW` with `FILE_FLAG_NO_BUFFERING` + `ReadFile`/`OVERLAPPED`). The CLI rejects `--model qwen4` on Linux; use the Python `qwen4_moe/` runtime for Qwen4, or the C++ `ult_run` / `ult_serve` binaries (or Rust `--model lfm3`) for LFM2/LFM3.
 
 ### Disabled on `sm_61` (guarded by `ULT_HAS_AMPERE_MMA` / `ULT_HAS_CP_ASYNC` / `ULT_HAS_FAST_FP16_MATH`)
 - `HMMA` / `IMMA` tensor-core paths (`m16n8k32`, `ldmatrix`, `tcb_m16`).

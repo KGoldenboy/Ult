@@ -75,17 +75,19 @@ def compute_vram_expert_budget_bytes(
     device: Optional[Union[str, torch.device, int]] = None,
     requested_bytes: Optional[int] = None,
     reserve_bytes: int = 512 * 1024 * 1024,
+    reclaimable_bytes: int = 0,
 ) -> Optional[int]:
     """Auto-size the VRAM expert budget from `cuMemGetInfo`.
 
     Caps to the real device VRAM (so an 8 GB GPU never assumes a 12 GB RTX 3060 budget)
     and leaves `reserve_bytes` of headroom for CUDA context/scratch allocations.
+    `reclaimable_bytes` are resident allocations that will be freed before reallocating.
     Returns `requested_bytes` unchanged if device memory info is unavailable.
     """
     free_b, total_b = query_vram_info(device)
     if total_b <= 0:
         return int(requested_bytes) if requested_bytes is not None else None
-    usable = max(0, min(int(free_b), int(total_b)) - int(reserve_bytes))
+    usable = max(0, min(int(free_b) + int(reclaimable_bytes), int(total_b)) - int(reserve_bytes))
     if requested_bytes is None:
         return int(usable)
     return int(min(int(requested_bytes), usable))
@@ -295,7 +297,9 @@ class ZipfianExpertPlacer:
                     if EXPERT_PROJS[0] in exps0:
                         dev = exps0[EXPERT_PROJS[0]].ptr_table.device
                         break
-                auto_budget = compute_vram_expert_budget_bytes(device=dev, requested_bytes=current_vram_bytes)
+                auto_budget = compute_vram_expert_budget_bytes(
+                    device=dev, requested_bytes=current_vram_bytes, reclaimable_bytes=current_vram_bytes
+                )
                 vram_budget_bytes = current_vram_bytes if auto_budget is None else auto_budget
             hot_by_layer = ZipfianExpertPlacer.solve_global_knapsack(
                 freqs, bytes_per_exp, int(vram_budget_bytes)

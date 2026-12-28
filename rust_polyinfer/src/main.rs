@@ -1092,6 +1092,14 @@ fn main() {
         }
         return;
     }
+    #[cfg(not(windows))]
+    if cli.model == "qwen4" {
+        eprintln!(
+            "[rust_polyinfer ERROR] --model qwen4 requires Win32 direct unbuffered I/O and is supported only on Windows. \
+             On Linux use the Python qwen4_moe/ runtime, or ult_run/ult_serve for LFM2/LFM3."
+        );
+        process::exit(1);
+    }
     let res = match cli.model.as_str() {
         "lfm3" => run_lfm3(&cli),
         "nanbeige" => run_nanbeige(&cli),

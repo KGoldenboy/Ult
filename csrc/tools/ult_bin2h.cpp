@@ -72,12 +72,17 @@ std::string sha256_hex(const std::vector<uint8_t>& data) {
 } /* namespace */
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        std::fprintf(stderr, "Usage: ult_bin2h <input.cubin> <output.hpp>\n");
+    if (argc != 3 && argc != 4) {
+        std::fprintf(stderr, "Usage: ult_bin2h <input.cubin> <output.hpp> [symbol_suffix]\n");
         return 2;
     }
     const std::filesystem::path in_path(argv[1]);
     const std::filesystem::path out_path(argv[2]);
+    const std::string suffix = (argc == 4 && argv[3][0] != '\0') ? std::string(argv[3]) : std::string("Sm86");
+    std::string upper;
+    for (char c : suffix) {
+        upper.push_back((c >= 'a' && c <= 'z') ? static_cast<char>(c - 'a' + 'A') : c);
+    }
 
     std::ifstream ifs(in_path, std::ios::binary | std::ios::ate);
     if (!ifs) {
@@ -109,14 +114,16 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERROR: Failed to create %s\n", argv[2]);
         return 1;
     }
-    ofs << "#ifndef ULT_CUBIN_SM86_EMBEDDED_HPP\n"
-        << "#define ULT_CUBIN_SM86_EMBEDDED_HPP\n\n"
+    const std::string guard = "ULT_CUBIN_" + upper + "_EMBEDDED_HPP";
+    const std::string sym = "kUltCubin" + suffix;
+    ofs << "#ifndef " << guard << "\n"
+        << "#define " << guard << "\n\n"
         << "#include <cstddef>\n"
         << "#include <cstdint>\n\n"
         << "namespace ult::bin {\n\n"
-        << "static constexpr const char* kUltCubinSm86Sha256 = \"" << sha << "\";\n"
-        << "static constexpr size_t      kUltCubinSm86Size   = " << data.size() << "u;\n"
-        << "alignas(16) static constexpr uint8_t kUltCubinSm86[] = {\n";
+        << "static constexpr const char* " << sym << "Sha256 = \"" << sha << "\";\n"
+        << "static constexpr size_t      " << sym << "Size   = " << data.size() << "u;\n"
+        << "alignas(16) static constexpr uint8_t " << sym << "[] = {\n";
 
     char line_buf[256];
     for (size_t i = 0; i < data.size(); i += 16u) {
@@ -131,7 +138,7 @@ int main(int argc, char** argv) {
     }
     ofs << "};\n\n"
         << "} /* namespace ult::bin */\n\n"
-        << "#endif /* ULT_CUBIN_SM86_EMBEDDED_HPP */\n";
+        << "#endif /* " << guard << " */\n";
     ofs.flush();
     if (!ofs) {
         std::fprintf(stderr, "ERROR: Failed to write %s\n", argv[2]);

@@ -2,14 +2,23 @@
 #ifndef ULT_CUBIN_ARCH
 #define ULT_CUBIN_ARCH "86"
 #endif
-#if defined(__has_include)
-#  if __has_include("ult_cubin_sm61_embedded.hpp")
-#    include "ult_cubin_sm61_embedded.hpp"
-#  else
-#    include "ult_cubin_sm86_embedded.hpp"
-#  endif
-#else
+#if defined(ULT_HAS_CUBIN_SM61)
+#  include "ult_cubin_sm61_embedded.hpp"
+#endif
+#if defined(ULT_HAS_CUBIN_SM86)
 #  include "ult_cubin_sm86_embedded.hpp"
+#endif
+#if !defined(ULT_HAS_CUBIN_SM61) && !defined(ULT_HAS_CUBIN_SM86)
+#  include ULT_CUBIN_PRIMARY_HEADER
+#endif
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <dlfcn.h>
 #endif
 
 #include <algorithm>
@@ -26,6 +35,44 @@
 #include "ult/core/ult_types.h"
 
 namespace {
+
+bool query_device_compute_capability(int& major, int& minor) {
+    using CuInitFn = int (*)(unsigned int);
+    using CuDeviceGetFn = int (*)(int*, int);
+    using CuDeviceGetAttributeFn = int (*)(int*, int, int);
+#ifdef _WIN32
+    HMODULE lib = LoadLibraryA("nvcuda.dll");
+    if (!lib) return false;
+    auto cuInit = reinterpret_cast<CuInitFn>(GetProcAddress(lib, "cuInit"));
+    auto cuDeviceGet = reinterpret_cast<CuDeviceGetFn>(GetProcAddress(lib, "cuDeviceGet"));
+    auto cuDeviceGetAttribute = reinterpret_cast<CuDeviceGetAttributeFn>(GetProcAddress(lib, "cuDeviceGetAttribute"));
+    const bool syms_ok = (cuInit != nullptr) && (cuDeviceGet != nullptr) && (cuDeviceGetAttribute != nullptr);
+#else
+    void* lib = dlopen("libcuda.so.1", RTLD_LAZY);
+    if (!lib) return false;
+    auto cuInit = reinterpret_cast<CuInitFn>(dlsym(lib, "cuInit"));
+    auto cuDeviceGet = reinterpret_cast<CuDeviceGetFn>(dlsym(lib, "cuDeviceGet"));
+    auto cuDeviceGetAttribute = reinterpret_cast<CuDeviceGetAttributeFn>(dlsym(lib, "cuDeviceGetAttribute"));
+    const bool syms_ok = (cuInit != nullptr) && (cuDeviceGet != nullptr) && (cuDeviceGetAttribute != nullptr);
+#endif
+    bool ok = syms_ok;
+    int dev = 0;
+    int maj = 0;
+    int min = 0;
+    /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR == 75, MINOR == 76 */
+    if (ok) ok = (cuInit(0) == 0) && (cuDeviceGet(&dev, 0) == 0);
+    if (ok) ok = (cuDeviceGetAttribute(&maj, 75, dev) == 0) && (cuDeviceGetAttribute(&min, 76, dev) == 0);
+#ifdef _WIN32
+    FreeLibrary(lib);
+#else
+    dlclose(lib);
+#endif
+    if (ok) {
+        major = maj;
+        minor = min;
+    }
+    return ok;
+}
 
 inline float f16_to_f32_host(uint16_t h) {
     const uint32_t s = (static_cast<uint32_t>(h) & 0x8000u) << 16;
@@ -130,9 +177,46 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    int cc_major = 0;
+    int cc_minor = 0;
+    if (!query_device_compute_capability(cc_major, cc_minor)) {
+        std::fprintf(stderr, "FATAL: Failed to query GPU compute capability\n");
+        return 1;
+    }
+    const int cc = cc_major * 10 + cc_minor;
+    const void* cubin_image = nullptr;
+    size_t cubin_size = 0;
+    const char* cubin_sha = nullptr;
+    const char* cubin_arch = nullptr;
+    if (cc >= 80) {
+#if defined(ULT_HAS_CUBIN_SM86)
+        cubin_image = ult::bin::kUltCubinSm86;
+        cubin_size  = ult::bin::kUltCubinSm86Size;
+        cubin_sha   = ult::bin::kUltCubinSm86Sha256;
+        cubin_arch  = "86";
+#else
+        std::fprintf(stderr, "FATAL: GPU is sm_%d%d but this build has no embedded sm_86 CUBIN\n", cc_major, cc_minor);
+        return 1;
+#endif
+    } else if (cc == 61) {
+#if defined(ULT_HAS_CUBIN_SM61)
+        cubin_image = ult::bin::kUltCubinSm61;
+        cubin_size  = ult::bin::kUltCubinSm61Size;
+        cubin_sha   = ult::bin::kUltCubinSm61Sha256;
+        cubin_arch  = "61";
+#else
+        std::fprintf(stderr, "FATAL: GPU is sm_61 but this build has no embedded sm_61 CUBIN\n");
+        return 1;
+#endif
+    } else {
+        std::fprintf(stderr, "FATAL: Unsupported GPU compute capability sm_%d%d (need sm_61 or sm_80+)\n",
+                     cc_major, cc_minor);
+        return 1;
+    }
+
     double load_us = 0.0;
-    if (!eng.load_embedded_cubin(ult::bin::kUltCubinSm86, ult::bin::kUltCubinSm86Size, &load_us)) {
-        std::fprintf(stderr, "FATAL: Failed to load embedded sm_" ULT_CUBIN_ARCH " CUBIN ELF\n");
+    if (!eng.load_embedded_cubin(cubin_image, cubin_size, &load_us)) {
+        std::fprintf(stderr, "FATAL: Failed to load embedded sm_%s CUBIN ELF\n", cubin_arch);
         return 1;
     }
 
@@ -148,10 +232,9 @@ int main(int argc, char** argv) {
     auto st = eng.create_stream();
 
     std::printf("===================================================================================\n");
-    std::printf("ult Bare-Metal Raw sm_" ULT_CUBIN_ARCH " CUBIN Machine-Code Engine (ZERO cudart, ZERO NVRTC)\n");
+    std::printf("ult Bare-Metal Raw sm_%s CUBIN Machine-Code Engine (ZERO cudart, ZERO NVRTC)\n", cubin_arch);
     std::printf("GPU: %s (%d SMs) | CUBIN: %zu bytes | SHA256: %.16s... | Cold load: %.1f us\n",
-                eng.device_name(), eng.device_sms(), ult::bin::kUltCubinSm86Size,
-                ult::bin::kUltCubinSm86Sha256, load_us);
+                eng.device_name(), eng.device_sms(), cubin_size, cubin_sha, load_us);
     std::printf("===================================================================================\n");
 
     /* 1. Live 64 MiB STREAM read ceiling */
@@ -386,8 +469,9 @@ int main(int argc, char** argv) {
         std::ofstream ofs(json_path);
         ofs << "{\n";
         ofs << "  \"gpu\": \"" << eng.device_name() << "\",\n";
-        ofs << "  \"cubin_bytes\": " << ult::bin::kUltCubinSm86Size << ",\n";
-        ofs << "  \"cubin_sha256\": \"" << ult::bin::kUltCubinSm86Sha256 << "\",\n";
+        ofs << "  \"cubin_arch\": \"" << cubin_arch << "\",\n";
+        ofs << "  \"cubin_bytes\": " << cubin_size << ",\n";
+        ofs << "  \"cubin_sha256\": \"" << cubin_sha << "\",\n";
         ofs << "  \"cold_load_us\": " << load_us << ",\n";
         ofs << "  \"stream_read_gb_s\": " << stream_gb_s << ",\n";
         ofs << "  \"w4a16_swiglu_cos\": " << cos_sw << ",\n";
@@ -402,6 +486,6 @@ int main(int argc, char** argv) {
         ofs << "  \"q4k_gemv_direct_gb_s\": " << q_gb << "\n";
         ofs << "}\n";
     }
-    std::printf("PASS: Zero-cudart raw sm_" ULT_CUBIN_ARCH " CUBIN engine verified!\n");
+    std::printf("PASS: Zero-cudart raw sm_%s CUBIN engine verified!\n", cubin_arch);
     return 0;
 }

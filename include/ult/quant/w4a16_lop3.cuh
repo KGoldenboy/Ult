@@ -148,14 +148,14 @@ __device__ __forceinline__ float dot_word8_lop3_f32(
 /* Marlin-style lop3.b32 (0xEA) + 0x64006400u FP16x2 nibble unpack (centered by -8 via 0x64086408u)
  * + fma.rn.f16x2 accumulation.
  * Computes sum_{j=0..7} (q_j - 8) * x_j with zero catastrophic cancellation.
- * On sm_61 (!ULT_HAS_FAST_FP16_MATH) uses the FP32 unpack path and returns a hi+lo FP16x2 pair
- * whose sum (h2_sum_to_f32) approximates the FP32 result to ~22 bits. */
+ * Only for sm_70+ (ULT_HAS_FAST_FP16_MATH); sm_61 callers keep the group accumulator in FP32
+ * via dot_word8_lop3_f32 so intermediate sums never overflow the FP16 range. */
+#if ULT_HAS_FAST_FP16_MATH
 __device__ __forceinline__ uint32_t dot_word8_lop3_h2(
     uint32_t packed,
     uint4    xh2,
     uint32_t acc_h2
 ) {
-#if ULT_HAS_FAST_FP16_MATH
     constexpr uint32_t kMask   = 0x000F000Fu;
     constexpr uint32_t kBias   = 0x64006400u; /* FP16x2(1024.0, 1024.0) */
     constexpr uint32_t kBiasM8 = 0x64086408u; /* FP16x2(1032.0, 1032.0) -> (q - 8) in [-8..+7] */
@@ -176,14 +176,8 @@ __device__ __forceinline__ uint32_t dot_word8_lop3_h2(
     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q26), "r"(xh2.z), "r"(acc_h2));
     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc_h2) : "r"(q37), "r"(xh2.w), "r"(acc_h2));
     return acc_h2;
-#else
-    const float prev = h2_sum_to_f32(acc_h2);
-    const float sum  = dot_word8_lop3_f32(packed, xh2, prev);
-    const float hi   = ult::f16_to_f32(ult::f32_to_f16(sum));
-    const float rem  = sum - hi;
-    return pack_f32_to_h2(rem, hi);
-#endif
 }
+#endif
 
 } /* namespace quant */
 } /* namespace ult */

@@ -641,7 +641,7 @@ void gqa_prefill_flash_f16_q8_1_kernel(
  *     - 6-step hazard-free cp.async K/V overlap pipeline; 100 KiB carveout gives 2 CTAs/SM at HD=128. */
 template <int Tag, typename KernelFn>
 inline void enable_max_smem_carveout_once_pf(KernelFn fn, size_t dyn_smem_bytes = 0) {
-    const ult::DeviceCaps& caps = ult::query_device_caps();
+    const ult::DeviceCaps& caps = ult::current_device_caps();
     if (dyn_smem_bytes > 49152u && caps.max_smem_per_block_optin < static_cast<int>(dyn_smem_bytes)) {
         return;
     }
@@ -2021,7 +2021,7 @@ bool launch_gqa_prefill_flash_f16_q8_1(
     const bool gqa_pair = (((n_q / n_kv) & 1) == 0);
     const bool aligned16 = (((reinterpret_cast<uintptr_t>(k_cache_f16) | reinterpret_cast<uintptr_t>(v_cache_f16)) & 15u) == 0u);
     const int gx = gqa_pair ? (n_q / 2) : n_q;
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         if (hd == 64) {
             if (gqa_pair && aligned16)       gqa_prefill_flash_simt_fp32_kernel<64, true, false, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
             else if (gqa_pair)               gqa_prefill_flash_simt_fp32_kernel<64, true, false, false><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
@@ -2136,7 +2136,7 @@ bool launch_gqa_prefill_flash_q8_q8_1(
     const bool aligned16 = (((reinterpret_cast<uintptr_t>(k_cache_q8) | reinterpret_cast<uintptr_t>(v_cache_q8)) & 15u) == 0u);
     const bool aligned4 = (((reinterpret_cast<uintptr_t>(k_cache_q8) | reinterpret_cast<uintptr_t>(v_cache_q8)) & 3u) == 0u);
     const int gx = gqa_pair ? (n_q / 2) : n_q;
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         if (hd == 64) {
             if (gqa_pair && aligned4)        gqa_prefill_flash_simt_fp32_kernel<64, true, true, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
             else if (gqa_pair)               gqa_prefill_flash_simt_fp32_kernel<64, true, true, false><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);

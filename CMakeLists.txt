@@ -9,6 +9,35 @@ endif()
 
 project(ult VERSION 0.2.63 LANGUAGES CXX CUDA)
 
+# Normalize CMAKE_CUDA_ARCHITECTURES (e.g. "61", "86", "61;86", "86-real") and
+# derive whether this compiled image contains any Ampere+ (>= 80) code.
+set(ULT_CUDA_ARCH_LIST "")
+set(_ult_arch_known FALSE)
+if(CMAKE_CUDA_ARCHITECTURES)
+    foreach(_arch_raw IN LISTS CMAKE_CUDA_ARCHITECTURES)
+        string(REGEX REPLACE "-(real|virtual)$" "" _arch "${_arch_raw}")
+        if(_arch MATCHES "^[0-9]+$")
+            set(_ult_arch_known TRUE)
+            list(APPEND ULT_CUDA_ARCH_LIST "${_arch}")
+        endif()
+    endforeach()
+endif()
+list(REMOVE_DUPLICATES ULT_CUDA_ARCH_LIST)
+set(ULT_BUILD_HAS_AMPERE_TC 1)
+if(_ult_arch_known)
+    set(ULT_BUILD_HAS_AMPERE_TC 0)
+    foreach(_arch IN LISTS ULT_CUDA_ARCH_LIST)
+        if(_arch GREATER_EQUAL 80)
+            set(ULT_BUILD_HAS_AMPERE_TC 1)
+        endif()
+    endforeach()
+endif()
+if(NOT ULT_CUDA_ARCH_LIST)
+    set(ULT_CUDA_ARCH_LIST "86")
+    set(ULT_BUILD_HAS_AMPERE_TC 1)
+endif()
+list(GET ULT_CUDA_ARCH_LIST 0 ULT_PRIMARY_ARCH)
+
 # =============================================================================
 # Standards & Target Architectures (NO global --use_fast_math)
 # =============================================================================
@@ -20,13 +49,6 @@ set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
 
-set(ULT_PRIMARY_ARCH "86")
-if(CMAKE_CUDA_ARCHITECTURES)
-    list(GET CMAKE_CUDA_ARCHITECTURES 0 ULT_PRIMARY_ARCH)
-    if(NOT ULT_PRIMARY_ARCH MATCHES "^[0-9]+$")
-        set(ULT_PRIMARY_ARCH "86")
-    endif()
-endif()
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -64,6 +86,9 @@ if(ULT_PTXAS_VERBOSE)
         $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas=-v>
     )
 endif()
+target_compile_definitions(ult_compile_options INTERFACE
+    ULT_BUILD_HAS_AMPERE_TC=${ULT_BUILD_HAS_AMPERE_TC}
+)
 
 # =============================================================================
 # Core Static Library (ult_core)
@@ -157,50 +182,56 @@ target_compile_options(ult_bin2h PRIVATE
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -O2>
 )
 
-set(ULT_HOT_CUBIN "${CMAKE_BINARY_DIR}/bin/ult_hot_sm${ULT_PRIMARY_ARCH}.cubin")
-set(ULT_CUBIN_HDR "${CMAKE_BINARY_DIR}/generated/ult_cubin_sm${ULT_PRIMARY_ARCH}_embedded.hpp")
 set(ULT_CUBIN_CCBIN "")
 if(NOT MSVC AND CMAKE_CUDA_HOST_COMPILER)
     set(ULT_CUBIN_CCBIN "-ccbin=${CMAKE_CUDA_HOST_COMPILER}")
 endif()
 
-add_custom_command(
-    OUTPUT "${ULT_HOT_CUBIN}"
-    COMMAND "${CMAKE_CUDA_COMPILER}"
-        -cubin -arch=sm_${ULT_PRIMARY_ARCH} -std=c++20 -O3
-        --ptxas-options=-v
-        ${ULT_CUBIN_CCBIN}
-        -allow-unsupported-compiler
-        -I "${CMAKE_CURRENT_SOURCE_DIR}/include"
-        -c "${CMAKE_CURRENT_SOURCE_DIR}/csrc/bin_engine/ult_hot_kernels.cu"
-        -o "${ULT_HOT_CUBIN}"
-    DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/bin_engine/ult_hot_kernels.cu"
-        "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/core/ult_ptx.cuh"
-        "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/core/ult_math.cuh"
-        "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/core/ult_types.h"
-        "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/quant/w4a16_lop3.cuh"
-        "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/quant/ggml_vecdotq.cuh"
-    COMMENT "Compiling raw sm_${ULT_PRIMARY_ARCH} ELF machine-code CUBIN (ult_hot_sm${ULT_PRIMARY_ARCH}.cubin)"
-    VERBATIM
-)
-
-add_custom_command(
-    OUTPUT "${ULT_CUBIN_HDR}"
-    COMMAND "$<TARGET_FILE:ult_bin2h>"
-        "${ULT_HOT_CUBIN}"
-        "${ULT_CUBIN_HDR}"
-    DEPENDS
-        ult_bin2h
-        "${ULT_HOT_CUBIN}"
-    COMMENT "Embedding ult_hot_sm${ULT_PRIMARY_ARCH}.cubin into C++20 constexpr header (zero-Python ult_bin2h)"
-    VERBATIM
-)
+set(ULT_CUBIN_HDRS "")
+set(ULT_BARE_CUBIN_DEFS "")
+foreach(ULT_ARCH IN LISTS ULT_CUDA_ARCH_LIST)
+    set(ULT_HOT_CUBIN "${CMAKE_BINARY_DIR}/bin/ult_hot_sm${ULT_ARCH}.cubin")
+    set(ULT_CUBIN_HDR "${CMAKE_BINARY_DIR}/generated/ult_cubin_sm${ULT_ARCH}_embedded.hpp")
+    add_custom_command(
+        OUTPUT "${ULT_HOT_CUBIN}"
+        COMMAND "${CMAKE_CUDA_COMPILER}"
+            -cubin -arch=sm_${ULT_ARCH} -std=c++20 -O3
+            --ptxas-options=-v
+            ${ULT_CUBIN_CCBIN}
+            -allow-unsupported-compiler
+            -I "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            -c "${CMAKE_CURRENT_SOURCE_DIR}/csrc/bin_engine/ult_hot_kernels.cu"
+            -o "${ULT_HOT_CUBIN}"
+        DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/csrc/bin_engine/ult_hot_kernels.cu"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/core/ult_ptx.cuh"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/core/ult_math.cuh"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/core/ult_types.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/quant/w4a16_lop3.cuh"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/quant/ggml_vecdotq.cuh"
+        COMMENT "Compiling raw sm_${ULT_ARCH} ELF machine-code CUBIN (ult_hot_sm${ULT_ARCH}.cubin)"
+        VERBATIM
+    )
+    add_custom_command(
+        OUTPUT "${ULT_CUBIN_HDR}"
+        COMMAND "$<TARGET_FILE:ult_bin2h>"
+            "${ULT_HOT_CUBIN}"
+            "${ULT_CUBIN_HDR}"
+            "Sm${ULT_ARCH}"
+        DEPENDS
+            ult_bin2h
+            "${ULT_HOT_CUBIN}"
+        COMMENT "Embedding ult_hot_sm${ULT_ARCH}.cubin into C++20 constexpr header (zero-Python ult_bin2h)"
+        VERBATIM
+    )
+    list(APPEND ULT_CUBIN_HDRS "${ULT_CUBIN_HDR}")
+    list(APPEND ULT_BARE_CUBIN_DEFS "ULT_HAS_CUBIN_SM${ULT_ARCH}=1")
+endforeach()
 
 add_executable(ult_bare_bench
     csrc/bin_engine/ult_driver_engine.cpp
     csrc/bin_engine/ult_bare_bench.cpp
-    "${ULT_CUBIN_HDR}"
+    ${ULT_CUBIN_HDRS}
 )
 target_include_directories(ult_bare_bench PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -211,7 +242,11 @@ target_compile_options(ult_bare_bench PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/W4 /O2 /permissive- /Zc:__cplusplus>
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -O2>
 )
-target_compile_definitions(ult_bare_bench PRIVATE ULT_CUBIN_ARCH="${ULT_PRIMARY_ARCH}")
+target_compile_definitions(ult_bare_bench PRIVATE
+    ULT_CUBIN_ARCH="${ULT_PRIMARY_ARCH}"
+    ULT_CUBIN_PRIMARY_HEADER="ult_cubin_sm${ULT_PRIMARY_ARCH}_embedded.hpp"
+    ${ULT_BARE_CUBIN_DEFS}
+)
 if(WIN32)
     target_link_libraries(ult_bare_bench PRIVATE kernel32)
 elseif(UNIX)

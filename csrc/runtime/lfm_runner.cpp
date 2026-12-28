@@ -16,12 +16,6 @@
 
 #include "ult/core/ult_math.cuh"
 #include "ult/core/ult_platform.h"
-#if !defined(__CUDACC__)
-/* Host C++20 translation unit: skip device-only PTX shim definitions (ABI declarations only). */
-#ifndef ULT_CORE_ULT_PTX_CUH
-#define ULT_CORE_ULT_PTX_CUH
-#endif
-#endif
 #include "ult/quant/ggml_vecdotq.cuh"
 #include "ult/quant/prefill_tc_kquants.cuh"
 #include "ult/quant/q8_1.cuh"
@@ -233,8 +227,8 @@ void* LfmRunner::upload_tensor(const std::string& name, GgmlType* out_type, bool
 bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_type) {
     cleanup();
     const auto t0 = std::chrono::steady_clock::now();
-    const ult::DeviceCaps& caps = ult::query_device_caps();
-    has_ampere_tc_ = caps.has_ampere_tc();
+    const ult::DeviceCaps& caps = ult::current_device_caps();
+    has_ampere_tc_ = ult::can_use_ampere_tc(caps);
     max_ctx_ = max_ctx;
     kv_type_ = kv_type;
 
@@ -299,7 +293,7 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_t
         size_t free_b = 0, total_b = 0;
         const bool have_mem = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
         const bool low_vram = have_mem && total_b <= (8ull << 30);
-        if (!caps.has_ampere_tc() || caps.max_smem_per_block_optin <= 49152 || low_vram) {
+        if (!ult::can_use_ampere_tc(caps) || caps.max_smem_per_block_optin <= 49152 || low_vram) {
             chunk_limit = 512;
         }
     }

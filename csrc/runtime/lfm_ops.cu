@@ -20,7 +20,7 @@ constexpr int kMaxAttnSplits  = 28; /* Max split slots (buffer stride); launch c
 
 /* Dynamic SM count query via Wave 1 cached DeviceCaps (fallback 28 if unavailable). */
 inline int ops_gpu_sm_count() {
-    const int sms = ult::query_device_caps().num_sms;
+    const int sms = ult::current_device_caps().num_sms;
     return (sms > 0) ? sms : 28;
 }
 

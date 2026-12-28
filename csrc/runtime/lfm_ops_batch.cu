@@ -1530,26 +1530,27 @@ void qk_norm_rope_lut_kv_batch_kernel(
  * matches Wave 2A B=1 gqa_splitk_f16_shared_stage1/stage2 BIT-FOR-BIT! */
 static constexpr int kBatchMaxAttnSplits = 28;
 
-__device__ __forceinline__ int choose_active_splits_exact_batch(int span, int n_kv) {
+__device__ __forceinline__ int choose_active_splits_exact_batch(int span, int n_kv, int max_splits) {
+    const int mid = (max_splits > 1) ? (max_splits >> 1) : 1;
+    int chosen;
     if (n_kv == 4) {
-        if (span <= 64)  return 1;
-        if (span <= 128) return 2;
-        if (span <= 192) return 4;
-        if (span <= 384) return 14;
-        return 28;
-    }
-    if (n_kv == 8) {
-        if (span <= 64)  return 1;
-        if (span <= 128) return 2;
-        if (span <= 256) return 4;
-        if (span <= 512) return 7;
-        return 14;
-    }
-    if (span <= 64)  return 1;
-    if (span <= 192) return 2;
-    if (span <= 384) return 4;
-    if (span <= 768) return 8;
-    return kBatchMaxAttnSplits;
+        if (span <= 64)  chosen = 1;
+        else if (span <= 128) chosen = 2;
+        else if (span <= 192) chosen = 4;
+        else if (span <= 384) chosen = mid;
+        else chosen = max_splits;
+    } else if (n_kv == 8) {
+        if (span <= 64)  chosen = 1;
+        else if (span <= 128) chosen = 2;
+        else if (span <= 256) chosen = 4;
+        else if (span <= 512) chosen = mid;
+        else chosen = max_splits;
+    } else if (span <= 64)  chosen = 1;
+    else if (span <= 192) chosen = 2;
+    else if (span <= 384) chosen = 4;
+    else if (span <= 768) chosen = (max_splits < 8) ? max_splits : 8;
+    else chosen = max_splits;
+    return (chosen < max_splits) ? chosen : max_splits;
 }
 
 __device__ __forceinline__ float subwarp16_reduce_sum_batch(float v) {
@@ -1587,7 +1588,8 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
     int                          swa_window,
     float                        scale,
     int                          kv_cap,
-    int                          kv_ring_mask
+    int                          kv_ring_mask,
+    int                          max_splits
 ) {
     const uint16_t* k_cache_f16 = static_cast<const uint16_t*>(k_cache_v);
     const uint16_t* v_cache_f16 = static_cast<const uint16_t*>(v_cache_v);
@@ -1633,7 +1635,7 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
     const int seq_len = base_pos + m + 1;
     const int t_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
     const int span    = seq_len - t_start;
-    const int active  = choose_active_splits_exact_batch(span, n_kv);
+    const int active  = choose_active_splits_exact_batch(span, n_kv, max_splits);
     const int chunk   = (span + active - 1) / active;
     const int kvh     = qh / (n_q / n_kv);
     const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
@@ -2429,7 +2431,7 @@ __device__ __forceinline__ void stage_q8_batch_soa64(
 
 template <int Tag, typename KernelFn>
 inline void enable_max_smem_carveout_once_b(KernelFn fn, size_t dyn_smem_bytes) {
-    const ult::DeviceCaps& caps = ult::query_device_caps();
+    const ult::DeviceCaps& caps = ult::current_device_caps();
     if (dyn_smem_bytes > 49152u && caps.max_smem_per_block_optin < static_cast<int>(dyn_smem_bytes)) {
         return;
     }
@@ -2453,8 +2455,17 @@ inline void enable_max_smem_carveout_once_b(KernelFn fn, size_t dyn_smem_bytes) 
 
 /* Wave 8: Dynamic SM count query via Wave 1 cached DeviceCaps (fallback 28 if unavailable). */
 inline int gpu_sm_count_batch() {
-    const int sms = ult::query_device_caps().num_sms;
+    const int sms = ult::current_device_caps().num_sms;
     return (sms > 0) ? sms : 28;
+}
+
+/* Split count mirroring B=1 attn_launch_splits (14 for n_kv=8, 28 for n_kv=4 on RTX 3060). */
+inline int batch_attn_launch_splits(int n_kv) {
+    const int sms = gpu_sm_count_batch();
+    const int cap = (n_kv == 8) ? (kBatchMaxAttnSplits / 2) : kBatchMaxAttnSplits;
+    const int target = (n_kv == 8) ? (sms / 2) : sms;
+    const int clamped = (target < 1) ? 1 : target;
+    return (clamped < cap) ? clamped : cap;
 }
 
 /* Wave 10: Bank-free 16-lane sub-warp Q4_K hoisted-nibble dot (SmallK, n_blocks <= 4) for M=1..8. */
@@ -3400,15 +3411,16 @@ void launch_gqa_causal_batch_f16_q8_1(const uint16_t* q_bf16, const uint16_t* k_
                                       int n_q, int n_kv, int hd, int swa_window, float scale, int M, cudaStream_t s,
                                       int kv_cap, int kv_ring_mask) {
     const bool u2_ok = (((reinterpret_cast<uintptr_t>(k_cache) | reinterpret_cast<uintptr_t>(v_cache)) & 7u) == 0u);
-    if (u2_ok && hd == 64) {
-        gqa_causal_batch_f16_exact_q8_1_kernel<64, false><<<dim3(n_q, M), 256, 0, s>>>(
-            q_bf16, k_cache, v_cache, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask);
-        return;
-    }
-    if (u2_ok && hd == 128) {
-        enable_max_smem_carveout_once_b<3>(gqa_causal_batch_f16_exact_q8_1_kernel<128, false>);
-        gqa_causal_batch_f16_exact_q8_1_kernel<128, false><<<dim3(n_q, M), 256, 0, s>>>(
-            q_bf16, k_cache, v_cache, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask);
+    if (u2_ok && (hd == 64 || hd == 128)) {
+        const int launch_splits = batch_attn_launch_splits(n_kv);
+        if (hd == 64) {
+            gqa_causal_batch_f16_exact_q8_1_kernel<64, false><<<dim3(n_q, M), 256, 0, s>>>(
+                q_bf16, k_cache, v_cache, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask, launch_splits);
+        } else {
+            enable_max_smem_carveout_once_b<3>(gqa_causal_batch_f16_exact_q8_1_kernel<128, false>);
+            gqa_causal_batch_f16_exact_q8_1_kernel<128, false><<<dim3(n_q, M), 256, 0, s>>>(
+                q_bf16, k_cache, v_cache, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask, launch_splits);
+        }
         return;
     }
     gqa_causal_batch_f16_q8_1_kernel<<<dim3(n_q, M), 128, 0, s>>>(
@@ -3421,15 +3433,16 @@ void launch_gqa_causal_batch_q8_q8_1(const uint16_t* q_bf16, const int8_t* k_cac
                                      int n_q, int n_kv, int hd, int swa_window, float scale, int M, cudaStream_t s,
                                      int kv_cap, int kv_ring_mask) {
     const bool u1_ok = (((reinterpret_cast<uintptr_t>(k_cache_q8) | reinterpret_cast<uintptr_t>(v_cache_q8)) & 3u) == 0u);
-    if (u1_ok && hd == 64) {
-        gqa_causal_batch_f16_exact_q8_1_kernel<64, true><<<dim3(n_q, M), 256, 0, s>>>(
-            q_bf16, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask);
-        return;
-    }
-    if (u1_ok && hd == 128) {
-        enable_max_smem_carveout_once_b<6>(gqa_causal_batch_f16_exact_q8_1_kernel<128, true>);
-        gqa_causal_batch_f16_exact_q8_1_kernel<128, true><<<dim3(n_q, M), 256, 0, s>>>(
-            q_bf16, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask);
+    if (u1_ok && (hd == 64 || hd == 128)) {
+        const int launch_splits = batch_attn_launch_splits(n_kv);
+        if (hd == 64) {
+            gqa_causal_batch_f16_exact_q8_1_kernel<64, true><<<dim3(n_q, M), 256, 0, s>>>(
+                q_bf16, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask, launch_splits);
+        } else {
+            enable_max_smem_carveout_once_b<6>(gqa_causal_batch_f16_exact_q8_1_kernel<128, true>);
+            gqa_causal_batch_f16_exact_q8_1_kernel<128, true><<<dim3(n_q, M), 256, 0, s>>>(
+                q_bf16, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask, launch_splits);
+        }
         return;
     }
 }
@@ -4242,7 +4255,7 @@ void launch_fused_qkv_gate_gemv_m16(const BlockQ4_K* wq, const BlockQ4_K* wk, co
     if (total_rows <= 0) return;
     const int n_blocks = K >> 8;
     const int sms = gpu_sm_count_batch();
-    const bool use_tcb = ult::query_device_caps().has_ampere_tc() &&
+    const bool use_tcb = ult::can_use_ampere_tc() &&
                          (total_rows > 1024) && (((dim_q | dim_kv | dim_gate) & 7) == 0);
     if (n_blocks <= 4) {
         if (use_tcb) {
@@ -4291,7 +4304,7 @@ void launch_q4k_swiglu_q8_1_m16(const BlockQ4_K* wg, const BlockQ4_K* wu, const 
     const int n_out_blks = out_features >> 5;
     const int n_blocks = K >> 8;
     const int sms = gpu_sm_count_batch();
-    const bool use_tcb = ult::query_device_caps().has_ampere_tc();
+    const bool use_tcb = ult::can_use_ampere_tc();
     if (n_blocks <= 4) {
         if (use_tcb && out_features >= 1024) {
             constexpr int kDynSmem = 23056; /* 16384 + 2048 + 4608 + 16 */

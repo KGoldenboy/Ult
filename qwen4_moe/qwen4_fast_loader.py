@@ -639,6 +639,7 @@ def _copy_file_range_to_gpu_slab(
             started[buf_idx] = True
             pos += sz
             buf_idx ^= 1
+    h2d_stream.synchronize()
     torch.cuda.current_stream(dst.device).wait_stream(h2d_stream)
 
 
@@ -1133,6 +1134,7 @@ class FastQwen4Loader:
         self.verbose = bool(verbose)
         self._pinned_thread: Optional[threading.Thread] = None
         self._pinned_ready = threading.Event()
+        self._pinned_bg_error: Optional[BaseException] = None
         self._pinned_bg_time_s: float = 0.0
 
         meta_path = self.cache_dir / "snapshot_meta.json"
@@ -1208,12 +1210,13 @@ class FastQwen4Loader:
         pin_map = {(int(pm["layer"]), str(pm["proj"])): pm for pm in self.meta["pinned_meta"]}
         native_total = int(self.meta["native_total_bytes"])
         w2_total = int(self.meta["w2_total_bytes"])
-        required_full = int(self.meta["backbone_total_bytes"]) + native_total + w2_total
+        # Backbone slab is already resident in free_vram_b accounting; only pending experts remain.
+        required_full = native_total + w2_total
         free_vram_b, _total_vram_b = query_vram_info(self.device)
         self._vram_budgeted = bool(free_vram_b > 0 and required_full + VRAM_RESERVE_BYTES > free_vram_b)
 
         if self._vram_budgeted:
-            avail = max(0, free_vram_b - VRAM_RESERVE_BYTES - int(self.meta["backbone_total_bytes"]))
+            avail = max(0, free_vram_b - VRAM_RESERVE_BYTES)
             native_bps = sum(int(nm["stride"]) for nm in native_meta)
             max_native = max((int(nm["n_vram"]) for nm in native_meta), default=0)
             n_native_vram = min(max_native, avail // native_bps) if native_bps > 0 else 0
@@ -1329,6 +1332,8 @@ class FastQwen4Loader:
                     try:
                         for dst_off, fp, foff, nb in pinned_fills:
                             _fill_pinned_range_from_file(self._pinned_slab, dst_off, fp, foff, nb)
+                    except BaseException as exc:
+                        self._pinned_bg_error = exc
                     finally:
                         self._pinned_bg_time_s = time.perf_counter() - tb0
                         self._pinned_ready.set()
@@ -1383,6 +1388,8 @@ class FastQwen4Loader:
                     tb0 = time.perf_counter()
                     try:
                         _fill_pinned_slab_from_file(self._pinned_slab, pin_file, pin_bytes)
+                    except BaseException as exc:
+                        self._pinned_bg_error = exc
                     finally:
                         self._pinned_bg_time_s = time.perf_counter() - tb0
                         self._pinned_ready.set()
@@ -1634,6 +1641,8 @@ class FastQwen4Loader:
         """Block until the background Tier-3 Pinned-RAM loader thread finishes (returns bg load seconds)."""
         if self._pinned_thread is not None:
             self._pinned_thread.join()
+        if self._pinned_bg_error is not None:
+            raise self._pinned_bg_error
         return self._pinned_bg_time_s
 
     def close(self) -> None:

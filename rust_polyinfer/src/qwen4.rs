@@ -128,6 +128,7 @@ struct Win32DirectFile {
 unsafe impl Send for Win32DirectFile {}
 
 impl Win32DirectFile {
+    #[cfg(windows)]
     fn open(path: &Path) -> Result<Self, String> {
         let wide = path_to_wide_null(path);
         let h = unsafe {
@@ -145,6 +146,11 @@ impl Win32DirectFile {
             return Err(format!("Win32 CreateFileW(NO_BUFFERING) failed for {}", path.display()));
         }
         Ok(Self { handle: h })
+    }
+
+    #[cfg(not(windows))]
+    fn open(_path: &Path) -> Result<Self, String> {
+        Err("Win32DirectFile is Windows-only; Rust Qwen4 direct-I/O is not supported on Unix".to_string())
     }
 
     /// Streams `[file_offset .. file_offset + n_bytes]` into GPU VRAM using a 4096B-aligned pinned staging buffer.

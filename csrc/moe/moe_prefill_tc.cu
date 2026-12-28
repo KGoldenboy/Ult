@@ -841,7 +841,7 @@ ULT_API ult_status_t ult_moe_prefill_tc_q4_1(
     }
     const ult::DeviceCaps& caps = ult::query_device_caps(device_id);
     const cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
-    if (caps.has_ampere_tc()) {
+    if (ult::can_use_ampere_tc(caps)) {
         const dim3 grid(static_cast<unsigned int>((N + 127) / 128),
                         static_cast<unsigned int>((M + 63) / 64), 1u);
         const dim3 block(256u, 1u, 1u);
@@ -876,7 +876,7 @@ ULT_API ult_status_t ult_moe_prefill_tc_w2_g128(
     }
     const ult::DeviceCaps& caps = ult::query_device_caps(device_id);
     const cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
-    if (caps.has_ampere_tc()) {
+    if (ult::can_use_ampere_tc(caps)) {
         const dim3 grid(static_cast<unsigned int>((N + 127) / 128),
                         static_cast<unsigned int>((M + 63) / 64), 1u);
         const dim3 block(256u, 1u, 1u);

@@ -24,7 +24,7 @@ constexpr int kMaxLmHeadCtas   = 256;
  * Unique <Tag> prevents template-type aliasing across kernels sharing the same function signature. */
 template <int Tag, typename KernelFn>
 inline void enable_max_smem_carveout_once(KernelFn fn) {
-    const ult::DeviceCaps& caps = ult::query_device_caps();
+    const ult::DeviceCaps& caps = ult::current_device_caps();
     if (caps.max_smem_per_block_optin <= 49152) return; /* sm_61: keep <= 48 KiB SMEM */
     thread_local int cached_dev = -1;
     int dev = 0;
@@ -48,7 +48,7 @@ __device__ __forceinline__ float f32_to_bf16_f32_argmax(float x) {
 
 /* Dynamic SM count from shared Wave 1 DeviceCaps (fallback 28 if unavailable). */
 inline int gpu_sm_count_for_device() {
-    const ult::DeviceCaps& caps = ult::query_device_caps();
+    const ult::DeviceCaps& caps = ult::current_device_caps();
     return (caps.num_sms > 0) ? caps.num_sms : 28;
 }
 
@@ -2455,7 +2455,7 @@ ULT_API ult_status_t ult_quant_gemv_q4k_m4(
                                          dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
                                          0, cuda_stream>>>(
             weights, activations, out_bf16, out_features, n_blocks, num_tokens);
-    } else if (ult::query_device_caps().use_cs_streaming(
+    } else if (ult::current_device_caps().use_cs_streaming(
                    static_cast<size_t>(out_features) * static_cast<size_t>(n_blocks) * sizeof(BlockQ4_K))) {
         const int64_t grid_x16 = (static_cast<int64_t>(out_features) + 15) / 16;
         if (grid_x16 <= 0 || grid_x16 > 2147483647LL) return ULT_ERR_INVALID_ARG;
@@ -3057,7 +3057,7 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_m4(
     } else {
         const int64_t grid_x8 = (static_cast<int64_t>(out_features) + (kGemvWarpsPerCta * 2) - 1) / (kGemvWarpsPerCta * 2);
         if (grid_x8 <= 0 || grid_x8 > 2147483647LL) return ULT_ERR_INVALID_ARG;
-        if (ult::query_device_caps().use_cs_streaming(
+        if (ult::current_device_caps().use_cs_streaming(
                 static_cast<size_t>(out_features) * row_stride)) {
             gemv_q6k_soa_m4_ktiled_kernel<true><<<dim3(static_cast<unsigned int>(grid_x8), 1u, 1u),
                                                   dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
@@ -5465,7 +5465,7 @@ ULT_API ult_status_t ult_quant_gemv_q4k_m16(
     if (num_tokens <= 8) {
         return ult_quant_gemv_q4k_m8(weights, activations, out_bf16, out_features, in_features, num_tokens, stream);
     }
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         /* sm_61: no IMMA -> two <=8-token DP4A launches (1x weight read each). */
         const int n1 = 8;
         const int n2 = num_tokens - n1;
@@ -5542,7 +5542,7 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_m16(
     if (num_tokens <= 8) {
         return ult_quant_gemv_q6k_soa_m8(weights_soa, activations, out_bf16, out_features, in_features, num_tokens, stream);
     }
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         /* sm_61: no IMMA -> two <=8-token DP4A launches (1x weight read each). */
         const int n1 = 8;
         const int n2 = num_tokens - n1;
@@ -5624,7 +5624,7 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_argmax_batch(
     const size_t row_stride = ult_quant_q6k_soa_row_stride(in_features);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
     const int n_ctas = lm_head_batch_ctas_for_device();
-    if (!ult::query_device_caps().has_ampere_tc() && num_tokens > 8) {
+    if (!ult::can_use_ampere_tc() && num_tokens > 8) {
         /* sm_61: no IMMA -> two <=8-token DP4A argmax-batch launches. */
         const int n1 = 8;
         const int n2 = num_tokens - n1;
@@ -5713,7 +5713,7 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_argmax_batch_fused(
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
     const int sms = gpu_sm_count_for_device();
     const int n_ctas = lm_head_batch_ctas_for_device();
-    if (!ult::query_device_caps().has_ampere_tc() && num_tokens > 8) {
+    if (!ult::can_use_ampere_tc() && num_tokens > 8) {
         /* sm_61: no IMMA -> two <=8-token fused DP4A launches sharing d_lm_done (self-reset). */
         const int n1 = 8;
         const int n2 = num_tokens - n1;

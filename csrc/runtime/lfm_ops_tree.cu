@@ -892,7 +892,6 @@ void gqa_tree_f16_q8_1_kernel(
     const int t_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
     const int span    = seq_len - t_start;
     const int active  = choose_active_splits_exact_tree(span, n_kv, max_splits);
-    if (active == 1) return; /* Direct-to-Q8_1 already written by Stage 1 fast path! */
     const int chunk   = (span + active - 1) / active;
 
     if constexpr (!Q8Kv) {
@@ -1403,7 +1402,7 @@ void launch_qk_norm_rope_tree_kv_q8(
 }
 
 static inline int tree_launch_splits_for(int n_kv) {
-    const int sms = ult::query_device_caps().num_sms;
+    const int sms = ult::current_device_caps().num_sms;
     const int eff_sms = (sms > 0) ? sms : kTreeMaxAttnSplits;
     const int cap = (n_kv == 8) ? (kTreeMaxAttnSplits / 2) : kTreeMaxAttnSplits;
     const int raw_splits = (n_kv == 8) ? (eff_sms / 2) : eff_sms;
@@ -3156,11 +3155,7 @@ bool launch_gqa_tree_splitk_f16_q8_1(
     }
     if (((reinterpret_cast<uintptr_t>(k_cache) | reinterpret_cast<uintptr_t>(v_cache)) & 7u) != 0u) return false;
     const bool aligned16 = (((reinterpret_cast<uintptr_t>(k_cache) | reinterpret_cast<uintptr_t>(v_cache)) & 15u) == 0u);
-    const int sms = ult::query_device_caps().num_sms;
-    const int eff_sms = (sms > 0) ? sms : kTreeMaxAttnSplits;
-    const int raw_splits = (n_kv == 8) ? (eff_sms / 2) : eff_sms;
-    const int launch_splits = (raw_splits < 1) ? 1
-                             : ((raw_splits < kTreeMaxAttnSplits) ? raw_splits : kTreeMaxAttnSplits);
+    const int launch_splits = tree_launch_splits_for(n_kv);
     if (hd == 64 && n_q == 16 && n_kv == 8) {
         if (M <= 4) {
             gqa_tree_splitk_stage1_kernel<64, 2, 4, false><<<dim3(1, n_kv, launch_splits), 256, 0, s>>>(
@@ -3171,7 +3166,7 @@ bool launch_gqa_tree_splitk_f16_q8_1(
                 q_bf16, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
                 max_ctx, launch_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         } else if (aligned16) {
-            const bool use_tc = ult::query_device_caps().has_ampere_tc();
+            const bool use_tc = ult::can_use_ampere_tc();
             const int mz_wg2 = use_tc ? 1 : ((M + 7) / 8);
             if (use_tc) {
                 if (swa_window > 0) {
@@ -3265,11 +3260,7 @@ bool launch_gqa_tree_splitk_q8_q8_1(
     }
     if (((reinterpret_cast<uintptr_t>(k_cache_q8) | reinterpret_cast<uintptr_t>(v_cache_q8)) & 3u) != 0u) return false;
     const bool aligned16 = (((reinterpret_cast<uintptr_t>(k_cache_q8) | reinterpret_cast<uintptr_t>(v_cache_q8)) & 15u) == 0u);
-    const int sms = ult::query_device_caps().num_sms;
-    const int eff_sms = (sms > 0) ? sms : kTreeMaxAttnSplits;
-    const int raw_splits = (n_kv == 8) ? (eff_sms / 2) : eff_sms;
-    const int launch_splits = (raw_splits < 1) ? 1
-                             : ((raw_splits < kTreeMaxAttnSplits) ? raw_splits : kTreeMaxAttnSplits);
+    const int launch_splits = tree_launch_splits_for(n_kv);
     if (hd == 64 && n_q == 16 && n_kv == 8) {
         if (M <= 4) {
             gqa_tree_splitk_stage1_kernel<64, 2, 4, true><<<dim3(1, n_kv, launch_splits), 256, 0, s>>>(
@@ -3280,7 +3271,7 @@ bool launch_gqa_tree_splitk_q8_q8_1(
                 q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
                 max_ctx, launch_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         } else if (aligned16) {
-            const bool use_tc = ult::query_device_caps().has_ampere_tc();
+            const bool use_tc = ult::can_use_ampere_tc();
             const int mz_wg2 = use_tc ? 1 : ((M + 7) / 8);
             if (use_tc) {
                 if (swa_window > 0) {

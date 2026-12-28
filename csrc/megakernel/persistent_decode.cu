@@ -56,6 +56,7 @@ __device__ __forceinline__ float dot_w4_group32_lop3(
     uint32_t                     group_idx,
     bool                         use_act_cache
 ) {
+#if ULT_HAS_FAST_FP16_MATH
     uint32_t acc_h2 = 0u;
     if (use_act_cache) {
         const uint4* a = s_act_h2 + (group_idx << 2);
@@ -71,6 +72,23 @@ __device__ __forceinline__ float dot_w4_group32_lop3(
         acc_h2 = ult::quant::dot_word8_lop3_h2(packed.w, load_bf16x8_as_xh2(a + 24), acc_h2);
     }
     return ult::quant::h2_sum_to_f32(acc_h2);
+#else
+    float acc = 0.0f;
+    if (use_act_cache) {
+        const uint4* a = s_act_h2 + (group_idx << 2);
+        acc = ult::quant::dot_word8_lop3_f32(packed.x, a[0], acc);
+        acc = ult::quant::dot_word8_lop3_f32(packed.y, a[1], acc);
+        acc = ult::quant::dot_word8_lop3_f32(packed.z, a[2], acc);
+        acc = ult::quant::dot_word8_lop3_f32(packed.w, a[3], acc);
+    } else {
+        const uint16_t* a = x_bf16 + group_idx * kW4GroupSize;
+        acc = ult::quant::dot_word8_lop3_f32(packed.x, load_bf16x8_as_xh2(a + 0),  acc);
+        acc = ult::quant::dot_word8_lop3_f32(packed.y, load_bf16x8_as_xh2(a + 8),  acc);
+        acc = ult::quant::dot_word8_lop3_f32(packed.z, load_bf16x8_as_xh2(a + 16), acc);
+        acc = ult::quant::dot_word8_lop3_f32(packed.w, load_bf16x8_as_xh2(a + 24), acc);
+    }
+    return acc;
+#endif
 }
 
 /* Lock-free sense-reversing acquire/release GPU-scope grid barrier.

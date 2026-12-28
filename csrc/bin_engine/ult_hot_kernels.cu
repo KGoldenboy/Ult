@@ -101,12 +101,21 @@ void ult_cubin_w4a16_gemv_bf16(
                 const uint32_t* w_ptr = w_q4 + row_w_off + (static_cast<int64_t>(g_idx) << 4) + (q4_lane << 2);
                 const uint4* x_ptr = s_xh2 + (gl << 4) + (q4_lane << 2);
                 const uint4 w4 = ult::ptx::ldg_u4(w_ptr);
+#if ULT_HAS_FAST_FP16_MATH
                 uint32_t acc_h2 = 0u;
                 acc_h2 = ult::quant::dot_word8_lop3_h2(w4.x, x_ptr[0], acc_h2);
                 acc_h2 = ult::quant::dot_word8_lop3_h2(w4.y, x_ptr[1], acc_h2);
                 acc_h2 = ult::quant::dot_word8_lop3_h2(w4.z, x_ptr[2], acc_h2);
                 acc_h2 = ult::quant::dot_word8_lop3_h2(w4.w, x_ptr[3], acc_h2);
                 const float dot_centered = ult::quant::h2_sum_to_f32(acc_h2);
+#else
+                float dot_f = 0.0f;
+                dot_f = ult::quant::dot_word8_lop3_f32(w4.x, x_ptr[0], dot_f);
+                dot_f = ult::quant::dot_word8_lop3_f32(w4.y, x_ptr[1], dot_f);
+                dot_f = ult::quant::dot_word8_lop3_f32(w4.z, x_ptr[2], dot_f);
+                dot_f = ult::quant::dot_word8_lop3_f32(w4.w, x_ptr[3], dot_f);
+                const float dot_centered = dot_f;
+#endif
                 const float sc = ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_scales_bf16 + row_sc_off + g_idx)));
                 if (q4_lane == 0) {
                     const float zr = ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_zeros_bf16 + row_sc_off + g_idx)));
@@ -170,6 +179,7 @@ void ult_cubin_w4a16_swiglu_bf16(
                 const uint4 wg = ult::ptx::ldg_u4(w_gate_q4 + w_off);
                 const uint4 wu = ult::ptx::ldg_u4(w_up_q4 + w_off);
 
+#if ULT_HAS_FAST_FP16_MATH
                 uint32_t g_h2 = 0u;
                 g_h2 = ult::quant::dot_word8_lop3_h2(wg.x, x0, g_h2);
                 g_h2 = ult::quant::dot_word8_lop3_h2(wg.y, x1, g_h2);
@@ -181,16 +191,31 @@ void ult_cubin_w4a16_swiglu_bf16(
                 u_h2 = ult::quant::dot_word8_lop3_h2(wu.y, x1, u_h2);
                 u_h2 = ult::quant::dot_word8_lop3_h2(wu.z, x2, u_h2);
                 u_h2 = ult::quant::dot_word8_lop3_h2(wu.w, x3, u_h2);
-
+                const float g_dot = ult::quant::h2_sum_to_f32(g_h2);
+                const float u_dot = ult::quant::h2_sum_to_f32(u_h2);
+#else
+                float g_f = 0.0f;
+                g_f = ult::quant::dot_word8_lop3_f32(wg.x, x0, g_f);
+                g_f = ult::quant::dot_word8_lop3_f32(wg.y, x1, g_f);
+                g_f = ult::quant::dot_word8_lop3_f32(wg.z, x2, g_f);
+                g_f = ult::quant::dot_word8_lop3_f32(wg.w, x3, g_f);
+                float u_f = 0.0f;
+                u_f = ult::quant::dot_word8_lop3_f32(wu.x, x0, u_f);
+                u_f = ult::quant::dot_word8_lop3_f32(wu.y, x1, u_f);
+                u_f = ult::quant::dot_word8_lop3_f32(wu.z, x2, u_f);
+                u_f = ult::quant::dot_word8_lop3_f32(wu.w, x3, u_f);
+                const float g_dot = g_f;
+                const float u_dot = u_f;
+#endif
                 const float g_sc = ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_gate_scales_bf16 + row_sc_off + g_idx)));
                 const float u_sc = ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_up_scales_bf16 + row_sc_off + g_idx)));
                 if (q4_lane == 0) {
                     const float xs = s_xsum[gl];
-                    g_acc += g_sc * fmaf(8.0f - ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_gate_zeros_bf16 + row_sc_off + g_idx))), xs, ult::quant::h2_sum_to_f32(g_h2));
-                    u_acc += u_sc * fmaf(8.0f - ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_up_zeros_bf16 + row_sc_off + g_idx))), xs, ult::quant::h2_sum_to_f32(u_h2));
+                    g_acc += g_sc * fmaf(8.0f - ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_gate_zeros_bf16 + row_sc_off + g_idx))), xs, g_dot);
+                    u_acc += u_sc * fmaf(8.0f - ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_up_zeros_bf16 + row_sc_off + g_idx))), xs, u_dot);
                 } else {
-                    g_acc = fmaf(g_sc, ult::quant::h2_sum_to_f32(g_h2), g_acc);
-                    u_acc = fmaf(u_sc, ult::quant::h2_sum_to_f32(u_h2), u_acc);
+                    g_acc = fmaf(g_sc, g_dot, g_acc);
+                    u_acc = fmaf(u_sc, u_dot, u_acc);
                 }
             }
         }

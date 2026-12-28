@@ -10,6 +10,8 @@
 namespace ult {
 namespace ptx {
 
+#if defined(__CUDACC__)
+
 template <uint8_t ImmLut>
 __device__ __forceinline__ uint32_t lop3_b32(uint32_t a, uint32_t b, uint32_t c) {
     uint32_t d;
@@ -121,33 +123,23 @@ __device__ __forceinline__ int32_t redux_sync_add_s32(int32_t v) {
 #endif
 }
 
+/* Exact 16-lane subwarp reductions: butterfly within each half-warp independently.
+ * Never use half-masked redux.sync here; it serializes with WARPSYNC.EXCLUSIVE on Ampere. */
 __device__ __forceinline__ uint32_t redux_sync_max_u32_subwarp16(uint32_t v) {
-#if ULT_HAS_REDUX_SYNC
-    uint32_t out;
-    asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(out) : "r"(v));
-    return out;
-#else
     uint32_t o;
-    o = __shfl_xor_sync(0xffffffffu, v, 8); v = v > o ? v : o;
-    o = __shfl_xor_sync(0xffffffffu, v, 4); v = v > o ? v : o;
-    o = __shfl_xor_sync(0xffffffffu, v, 2); v = v > o ? v : o;
-    o = __shfl_xor_sync(0xffffffffu, v, 1); v = v > o ? v : o;
+    o = __shfl_xor_sync(0xffffffffu, v, 8, 16); v = v > o ? v : o;
+    o = __shfl_xor_sync(0xffffffffu, v, 4, 16); v = v > o ? v : o;
+    o = __shfl_xor_sync(0xffffffffu, v, 2, 16); v = v > o ? v : o;
+    o = __shfl_xor_sync(0xffffffffu, v, 1, 16); v = v > o ? v : o;
     return v;
-#endif
 }
 
 __device__ __forceinline__ int32_t redux_sync_add_s32_subwarp16(int32_t v) {
-#if ULT_HAS_REDUX_SYNC
-    int32_t out;
-    asm("redux.sync.add.s32 %0, %1, 0xffffffff;" : "=r"(out) : "r"(v));
-    return out;
-#else
-    v += __shfl_xor_sync(0xffffffffu, v, 8);
-    v += __shfl_xor_sync(0xffffffffu, v, 4);
-    v += __shfl_xor_sync(0xffffffffu, v, 2);
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    v += __shfl_xor_sync(0xffffffffu, v, 8, 16);
+    v += __shfl_xor_sync(0xffffffffu, v, 4, 16);
+    v += __shfl_xor_sync(0xffffffffu, v, 2, 16);
+    v += __shfl_xor_sync(0xffffffffu, v, 1, 16);
     return v;
-#endif
 }
 
 #if ULT_HAS_CP_ASYNC
@@ -410,7 +402,6 @@ __device__ __forceinline__ uint32_t shfl_xor_sync_u32(uint32_t mask, uint32_t va
     return out;
 }
 
-#if defined(__CUDACC__)
 template <int Tag>
 inline cudaError_t enable_max_smem_carveout_once(const void* fn, int bytes) {
     int dev = 0;
@@ -436,7 +427,8 @@ inline cudaError_t enable_max_smem_carveout_once(const void* fn, int bytes) {
     }
     return cudaSuccess;
 }
-#endif
+
+#endif /* defined(__CUDACC__) */
 
 } /* namespace ptx */
 } /* namespace ult */

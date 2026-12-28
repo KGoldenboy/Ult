@@ -780,8 +780,9 @@ __global__ __launch_bounds__(kTcThreads, 4) void q4_1_dp4a_m8_kernel(
             dot = ult::ptx::dp4a_s32(static_cast<int32_t>(qword & 0x0F0F0F0Fu), x0, dot);
             dot = ult::ptx::dp4a_s32(static_cast<int32_t>((qword >> 4) & 0x0F0F0F0Fu), x1, dot);
 #endif
-            dot += __shfl_xor_sync(0xffffffffu, dot, 1, 4);
-            dot += __shfl_xor_sync(0xffffffffu, dot, 2, 4);
+            const uint32_t lane_mask = 0x0Fu << ((lane >> 2) * 4);
+            dot += __shfl_xor_sync(lane_mask, dot, 1, 4);
+            dot += __shfl_xor_sync(lane_mask, dot, 2, 4);
             if (t == 0) {
                 const float sc = ult::f16_to_f32(bw.d);
                 const float mn = ult::f16_to_f32(bw.m);
@@ -981,7 +982,7 @@ ULT_API ult_status_t ult_q4_1_tc_m8_bf16(
     }
 
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         const int64_t grid_dp = (static_cast<int64_t>(out_features) + kTcWarpsPerCta - 1) / kTcWarpsPerCta;
         if (grid_dp <= 0 || grid_dp > 2147483647LL) return ULT_ERR_INVALID_ARG;
         q4_1_dp4a_m8_kernel<<<dim3(static_cast<unsigned int>(grid_dp), 1u, 1u),
