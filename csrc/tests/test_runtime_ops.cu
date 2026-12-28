@@ -6859,6 +6859,53 @@ void run_sm61_dp4a_prefill_and_q8kv_exact_tests(int& pass, int& fail) {
         }
     }
 
+    /* 1b. Q4_K DP4A prefill partial tiles on both M and N (M=65, N=65, K=512) */
+    {
+        constexpr int M = 65, N = 65, K = 512;
+        const int nb = K / 256;
+        const int nq8 = K / 32;
+        std::vector<BlockQ4_K> hw(static_cast<size_t>(N) * nb);
+        fill_rand_q4k(hw, rng, 0.5f);
+        std::vector<float> hx(static_cast<size_t>(M) * K);
+        for (auto& v : hx) v = fd(rng);
+        std::vector<BlockQ8_1> hxq;
+        cpu_quantize_q8_1_local(hx, hxq);
+
+        std::vector<float> ref(static_cast<size_t>(M) * N);
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                ref[static_cast<size_t>(m) * N + n] = static_cast<float>(
+                    cpu_dot_q4k_row(&hw[static_cast<size_t>(n) * nb], nb,
+                                    &hxq[static_cast<size_t>(m) * nq8]));
+            }
+        }
+
+        BlockQ4_K* dw = nullptr; BlockQ8_1* dx = nullptr; uint16_t* dout = nullptr;
+        cudaMalloc(&dw, hw.size() * sizeof(BlockQ4_K));
+        cudaMalloc(&dx, hxq.size() * sizeof(BlockQ8_1));
+        cudaMalloc(&dout, static_cast<size_t>(M) * N * 2);
+        cudaMemcpy(dw, hw.data(), hw.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+        cudaMemcpy(dx, hxq.data(), hxq.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+        const bool q4p_ok = (ult_prefill_tc_q4k(dx, dw, dout, M, N, K, nullptr) == ULT_OK);
+        const cudaError_t q4p_err = cudaDeviceSynchronize();
+        std::vector<uint16_t> hout(static_cast<size_t>(M) * N);
+        cudaMemcpy(hout.data(), dout, hout.size() * 2, cudaMemcpyDeviceToHost);
+        cudaFree(dw); cudaFree(dx); cudaFree(dout);
+
+        std::vector<float> got(hout.size());
+        bool finite = true;
+        for (size_t i = 0; i < hout.size(); ++i) {
+            got[i] = ult::bf16_to_f32(hout[i]);
+            if (!std::isfinite(got[i])) finite = false;
+        }
+        const double cos = cosine_f32(got, ref);
+        if (!q4p_ok || q4p_err != cudaSuccess || !finite || cos < 0.9999) {
+            std::fprintf(stderr, "  FAIL sm61 q4k_prefill_partial cos=%.7f finite=%d ok=%d err=%d\n",
+                         cos, int(finite), int(q4p_ok), int(q4p_err));
+            ok = false;
+        }
+    }
+
     /* 2. Q6_K_SoA DP4A prefill vs FP32 CPU reference (M=16, N=32, K=512) */
     {
         constexpr int M = 16, N = 32, K = 512;
@@ -6930,6 +6977,77 @@ void run_sm61_dp4a_prefill_and_q8kv_exact_tests(int& pass, int& fail) {
         }
     }
 
+    /* 2b. Q6_K_SoA DP4A prefill partial tiles on both M and N (M=65, N=65, K=512) */
+    {
+        constexpr int M = 65, N = 65, K = 512;
+        const int nb = K / 256;
+        const int nq8 = K / 32;
+        std::vector<BlockQ6_K> hq6(static_cast<size_t>(N) * nb);
+        std::uniform_int_distribution<int> du8(0, 255), di8(-16, 16);
+        for (auto& b : hq6) {
+            b.d = ult::f32_to_f16(0.02f);
+            for (int i = 0; i < 128; ++i) b.ql[i] = static_cast<uint8_t>(du8(rng));
+            for (int i = 0; i < 64; ++i)  b.qh[i] = static_cast<uint8_t>(du8(rng));
+            for (int i = 0; i < 16; ++i)  b.scales[i] = static_cast<int8_t>(di8(rng));
+        }
+        const size_t stride = ult_quant_q6k_soa_row_stride(K);
+        std::vector<uint8_t> hsoa(stride * static_cast<size_t>(N));
+        const bool repack_ok = (ult_quant_repack_q6k_to_soa(hq6.data(), hsoa.data(), N, K) == ULT_OK);
+        std::vector<float> hx(static_cast<size_t>(M) * K);
+        for (auto& v : hx) v = fd(rng);
+        std::vector<BlockQ8_1> hxq;
+        cpu_quantize_q8_1_local(hx, hxq);
+
+        std::vector<float> ref(static_cast<size_t>(M) * N, 0.0f);
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                double acc = 0.0;
+                const BlockQ6_K* row = hq6.data() + static_cast<size_t>(n) * nb;
+                for (int b = 0; b < nb; ++b) {
+                    const double d = static_cast<double>(ult::f16_to_f32(row[b].d));
+                    for (int j = 0; j < 256; ++j) {
+                        const int half = j >> 7, rr = j & 127, qg = rr >> 5, l = rr & 31;
+                        const int qlb = row[b].ql[half * 64 + (qg & 1) * 32 + l];
+                        const int qlv = (qg < 2) ? (qlb & 0x0F) : (qlb >> 4);
+                        const int qhv = (row[b].qh[half * 32 + l] >> (qg * 2)) & 0x03;
+                        const int q = (qlv | (qhv << 4)) - 32;
+                        const int sci = half * 8 + qg * 2 + (l >> 4);
+                        const BlockQ8_1& xb = hxq[static_cast<size_t>(m) * nq8 + b * 8 + (j >> 5)];
+                        acc += d * static_cast<double>(row[b].scales[sci]) * static_cast<double>(q)
+                             * static_cast<double>(ult::f16_to_f32(xb.d_f16))
+                             * static_cast<double>(xb.qs[j & 31]);
+                    }
+                }
+                ref[static_cast<size_t>(m) * N + n] = static_cast<float>(acc);
+            }
+        }
+
+        BlockQ8_1* dx = nullptr; uint8_t* dw = nullptr; uint16_t* dout = nullptr;
+        cudaMalloc(&dx, hxq.size() * sizeof(BlockQ8_1));
+        cudaMalloc(&dw, hsoa.size());
+        cudaMalloc(&dout, static_cast<size_t>(M) * N * 2);
+        cudaMemcpy(dx, hxq.data(), hxq.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+        cudaMemcpy(dw, hsoa.data(), hsoa.size(), cudaMemcpyHostToDevice);
+        const bool q6p_ok = (ult_prefill_tc_q6k_soa(dx, dw, dout, M, N, K, nullptr) == ULT_OK);
+        const cudaError_t q6p_err = cudaDeviceSynchronize();
+        std::vector<uint16_t> hout(static_cast<size_t>(M) * N);
+        cudaMemcpy(hout.data(), dout, hout.size() * 2, cudaMemcpyDeviceToHost);
+        cudaFree(dx); cudaFree(dw); cudaFree(dout);
+
+        std::vector<float> got(hout.size());
+        bool finite = true;
+        for (size_t i = 0; i < hout.size(); ++i) {
+            got[i] = ult::bf16_to_f32(hout[i]);
+            if (!std::isfinite(got[i])) finite = false;
+        }
+        const double cos = cosine_f32(got, ref);
+        if (!repack_ok || !q6p_ok || q6p_err != cudaSuccess || !finite || cos < 0.9999) {
+            std::fprintf(stderr, "  FAIL sm61 q6k_soa_prefill_partial cos=%.7f finite=%d ok=%d err=%d\n",
+                         cos, int(finite), int(q6p_ok), int(q6p_err));
+            ok = false;
+        }
+    }
+
     /* 3. Fused Q4_K SwiGLU -> Q8_1 DP4A prefill vs FP32 CPU reference (M=16, I=64, K=512) */
     {
         constexpr int M = 16, I = 64, K = 512;
@@ -6978,6 +7096,139 @@ void run_sm61_dp4a_prefill_and_q8kv_exact_tests(int& pass, int& fail) {
         if (!sw_ok || sw_err != cudaSuccess || !finite || cos < 0.9999) {
             std::fprintf(stderr, "  FAIL sm61 swiglu_prefill cos=%.7f finite=%d ok=%d err=%d\n",
                          cos, int(finite), int(sw_ok), int(sw_err));
+            ok = false;
+        }
+    }
+
+    /* 3b. Fused Q4_K SwiGLU partial M and non-multiple-of-64 I (M=33, I=96, K=512) */
+    {
+        constexpr int M = 33, I = 96, K = 512;
+        const int nb = K / 256;
+        const int nq8 = K / 32;
+        const int nq8_i = I / 32;
+        std::vector<BlockQ4_K> hg(static_cast<size_t>(I) * nb), hu(static_cast<size_t>(I) * nb);
+        fill_rand_q4k(hg, rng, 0.4f);
+        fill_rand_q4k(hu, rng, 0.4f);
+        std::vector<float> hx(static_cast<size_t>(M) * K);
+        for (auto& v : hx) v = fd(rng);
+        std::vector<BlockQ8_1> hxq;
+        cpu_quantize_q8_1_local(hx, hxq);
+
+        std::vector<float> ref(static_cast<size_t>(M) * I);
+        for (int m = 0; m < M; ++m) {
+            for (int i = 0; i < I; ++i) {
+                const float g = static_cast<float>(cpu_dot_q4k_row(&hg[static_cast<size_t>(i) * nb], nb,
+                                                                   &hxq[static_cast<size_t>(m) * nq8]));
+                const float u = static_cast<float>(cpu_dot_q4k_row(&hu[static_cast<size_t>(i) * nb], nb,
+                                                                   &hxq[static_cast<size_t>(m) * nq8]));
+                ref[static_cast<size_t>(m) * I + i] = static_cast<float>((g / (1.0 + std::exp(-static_cast<double>(g)))) * u);
+            }
+        }
+
+        BlockQ8_1* dx = nullptr; BlockQ8_1* dout = nullptr;
+        BlockQ4_K *dg = nullptr, *du = nullptr;
+        cudaMalloc(&dx, hxq.size() * sizeof(BlockQ8_1));
+        cudaMalloc(&dg, hg.size() * sizeof(BlockQ4_K));
+        cudaMalloc(&du, hu.size() * sizeof(BlockQ4_K));
+        cudaMalloc(&dout, static_cast<size_t>(M) * nq8_i * sizeof(BlockQ8_1));
+        cudaMemcpy(dx, hxq.data(), hxq.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+        cudaMemcpy(dg, hg.data(), hg.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+        cudaMemcpy(du, hu.data(), hu.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+        const bool swp_ok = (ult_prefill_tc_q4k_swiglu_q8_1(dx, dg, du, dout, M, I, K, nullptr) == ULT_OK);
+        const cudaError_t swp_err = cudaDeviceSynchronize();
+        std::vector<BlockQ8_1> hout(static_cast<size_t>(M) * nq8_i);
+        cudaMemcpy(hout.data(), dout, hout.size() * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+        cudaFree(dx); cudaFree(dg); cudaFree(du); cudaFree(dout);
+
+        std::vector<float> got;
+        dequant_q8_1(hout, got);
+        bool finite = true;
+        for (float v : got) if (!std::isfinite(v)) finite = false;
+        const double cos = cosine_f32(got, ref);
+        if (!swp_ok || swp_err != cudaSuccess || !finite || cos < 0.9999) {
+            std::fprintf(stderr, "  FAIL sm61 swiglu_prefill_partial cos=%.7f finite=%d ok=%d err=%d\n",
+                         cos, int(finite), int(swp_ok), int(swp_err));
+            ok = false;
+        }
+    }
+
+    /* 3c. Q4_K QKV+gate DP4A prefill partial tiles (M=33, dim_q=96, dim_kv=32, dim_gate=16, K=512) */
+    {
+        constexpr int M = 33, dim_q = 96, dim_kv = 32, dim_gate = 16, K = 512;
+        constexpr int total_n = dim_q + dim_kv + dim_gate;
+        const int nb = K / 256;
+        const int nq8 = K / 32;
+        std::vector<BlockQ4_K> hwq(static_cast<size_t>(dim_q) * nb);
+        std::vector<BlockQ4_K> hwk(static_cast<size_t>(dim_kv) * nb);
+        std::vector<BlockQ4_K> hwg(static_cast<size_t>(dim_gate) * nb);
+        fill_rand_q4k(hwq, rng, 0.4f);
+        fill_rand_q4k(hwk, rng, 0.4f);
+        fill_rand_q4k(hwg, rng, 0.4f);
+        std::vector<float> hx(static_cast<size_t>(M) * K);
+        for (auto& v : hx) v = fd(rng);
+        std::vector<BlockQ8_1> hxq;
+        cpu_quantize_q8_1_local(hx, hxq);
+
+        std::vector<float> ref(static_cast<size_t>(M) * total_n);
+        for (int m = 0; m < M; ++m) {
+            const BlockQ8_1* xrow = &hxq[static_cast<size_t>(m) * nq8];
+            float* rrow = &ref[static_cast<size_t>(m) * total_n];
+            for (int n = 0; n < dim_q; ++n)
+                rrow[n] = static_cast<float>(cpu_dot_q4k_row(&hwq[static_cast<size_t>(n) * nb], nb, xrow));
+            for (int n = 0; n < dim_kv; ++n)
+                rrow[dim_q + n] = static_cast<float>(cpu_dot_q4k_row(&hwk[static_cast<size_t>(n) * nb], nb, xrow));
+            for (int n = 0; n < dim_gate; ++n)
+                rrow[dim_q + dim_kv + n] = static_cast<float>(cpu_dot_q4k_row(&hwg[static_cast<size_t>(n) * nb], nb, xrow));
+        }
+
+        BlockQ8_1* dx = nullptr;
+        BlockQ4_K *dwq = nullptr, *dwk = nullptr, *dwg = nullptr;
+        uint16_t *dout_q = nullptr, *dout_k = nullptr, *dout_g = nullptr;
+        cudaMalloc(&dx, hxq.size() * sizeof(BlockQ8_1));
+        cudaMalloc(&dwq, hwq.size() * sizeof(BlockQ4_K));
+        cudaMalloc(&dwk, hwk.size() * sizeof(BlockQ4_K));
+        cudaMalloc(&dwg, hwg.size() * sizeof(BlockQ4_K));
+        cudaMalloc(&dout_q, static_cast<size_t>(M) * dim_q * 2);
+        cudaMalloc(&dout_k, static_cast<size_t>(M) * dim_kv * 2);
+        cudaMalloc(&dout_g, static_cast<size_t>(M) * dim_gate * 2);
+        cudaMemcpy(dx, hxq.data(), hxq.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+        cudaMemcpy(dwq, hwq.data(), hwq.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+        cudaMemcpy(dwk, hwk.data(), hwk.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+        cudaMemcpy(dwg, hwg.data(), hwg.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+        const bool qkv_ok = (ult_prefill_tc_q4k_qkv_gate(
+            dx, dwq, dwk, nullptr, dwg, dout_q, dout_k, nullptr, dout_g,
+            M, dim_q, dim_kv, dim_gate, K, nullptr) == ULT_OK);
+        const cudaError_t qkv_err = cudaDeviceSynchronize();
+        std::vector<uint16_t> hq_out(static_cast<size_t>(M) * dim_q);
+        std::vector<uint16_t> hk_out(static_cast<size_t>(M) * dim_kv);
+        std::vector<uint16_t> hg_out(static_cast<size_t>(M) * dim_gate);
+        cudaMemcpy(hq_out.data(), dout_q, hq_out.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hk_out.data(), dout_k, hk_out.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hg_out.data(), dout_g, hg_out.size() * 2, cudaMemcpyDeviceToHost);
+        cudaFree(dx); cudaFree(dwq); cudaFree(dwk); cudaFree(dwg);
+        cudaFree(dout_q); cudaFree(dout_k); cudaFree(dout_g);
+
+        std::vector<float> got(static_cast<size_t>(M) * total_n);
+        bool finite = true;
+        for (int m = 0; m < M; ++m) {
+            float* grow = &got[static_cast<size_t>(m) * total_n];
+            for (int n = 0; n < dim_q; ++n) {
+                grow[n] = ult::bf16_to_f32(hq_out[static_cast<size_t>(m) * dim_q + n]);
+                if (!std::isfinite(grow[n])) finite = false;
+            }
+            for (int n = 0; n < dim_kv; ++n) {
+                grow[dim_q + n] = ult::bf16_to_f32(hk_out[static_cast<size_t>(m) * dim_kv + n]);
+                if (!std::isfinite(grow[dim_q + n])) finite = false;
+            }
+            for (int n = 0; n < dim_gate; ++n) {
+                grow[dim_q + dim_kv + n] = ult::bf16_to_f32(hg_out[static_cast<size_t>(m) * dim_gate + n]);
+                if (!std::isfinite(grow[dim_q + dim_kv + n])) finite = false;
+            }
+        }
+        const double cos = cosine_f32(got, ref);
+        if (!qkv_ok || qkv_err != cudaSuccess || !finite || cos < 0.9999) {
+            std::fprintf(stderr, "  FAIL sm61 qkv_gate_prefill_partial cos=%.7f finite=%d ok=%d err=%d\n",
+                         cos, int(finite), int(qkv_ok), int(qkv_err));
             ok = false;
         }
     }
