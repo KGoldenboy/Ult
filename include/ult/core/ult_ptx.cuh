@@ -74,8 +74,9 @@ __device__ __forceinline__ float tanh_approx_f32(float x) {
     asm("tanh.approx.f32 %0, %1;" : "=f"(th) : "f"(x));
     return th;
 #else
-    const float e = ex2_approx_ftz_f32(-2.0f * x * 1.4426950408889634f);
-    return (1.0f - e) * rcp_approx_ftz_f32(1.0f + e);
+    const float ax = fabsf(x);
+    const float e  = ex2_approx_ftz_f32(-2.0f * ax * 1.4426950408889634f); /* always in [0, 1] */
+    return copysignf((1.0f - e) * rcp_approx_ftz_f32(1.0f + e), x);
 #endif
 }
 

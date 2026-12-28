@@ -204,6 +204,7 @@ foreach(ULT_ARCH IN LISTS ULT_CUDA_ARCH_LIST)
             -o "${ULT_HOT_CUBIN}"
         DEPENDS
             "${CMAKE_CURRENT_SOURCE_DIR}/csrc/bin_engine/ult_hot_kernels.cu"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/core/ult_platform.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/core/ult_ptx.cuh"
             "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/core/ult_math.cuh"
             "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/core/ult_types.h"

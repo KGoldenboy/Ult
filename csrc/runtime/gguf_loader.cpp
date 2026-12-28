@@ -278,7 +278,6 @@ bool GgufFile::open(const std::string& path) {
         return false;
     }
     (void)::madvise(view, fsize, MADV_SEQUENTIAL);
-    (void)::madvise(view, fsize, MADV_WILLNEED);
     file_handle_ = reinterpret_cast<void*>(static_cast<intptr_t>(fd) + 1);
     map_handle_  = nullptr;
     base_        = static_cast<const uint8_t*>(view);

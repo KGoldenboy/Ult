@@ -1249,12 +1249,27 @@ void commit_tree_kv_kernel(
 
 } /* namespace */
 
+constexpr size_t kTreeGqaHd128SmemBytes =
+    sizeof(SingleSmemQ<128, false>) +
+    sizeof(float) * 8 * 128 + sizeof(float) * 8 * 2 +
+    sizeof(float) * kTreeMaxAttnSplits * 128 + sizeof(float) * kTreeMaxAttnSplits * 2;
+
 template <int Dummy>
-static inline void enable_max_smem_carveout_once_t(const void* fn) {
-    static bool done = false;
-    if (!done) {
-        done = true;
-        cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+static inline void enable_max_smem_carveout_once_t(const void* fn, size_t bytes) {
+    const ult::DeviceCaps& caps = ult::current_device_caps();
+    if (caps.max_smem_per_block_optin <= 49152 ||
+        caps.max_smem_per_block_optin < static_cast<int>(bytes)) return;
+    thread_local int cached_dev = -1;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    if (dev != cached_dev) {
+        (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                   cudaSharedmemCarveoutMaxShared);
+        (void)cudaGetLastError();
+        cached_dev = dev;
     }
 }
 
@@ -1434,7 +1449,7 @@ bool launch_gqa_tree_f16_q8_1(
             q_bf16, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, d_meta, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, tree_launch_splits_for(n_kv));
         return true;
     } else if (hd == 128) {
-        enable_max_smem_carveout_once_t<0>(reinterpret_cast<const void*>(&gqa_tree_f16_q8_1_kernel<128, false>));
+        enable_max_smem_carveout_once_t<0>(reinterpret_cast<const void*>(&gqa_tree_f16_q8_1_kernel<128, false>), kTreeGqaHd128SmemBytes);
         gqa_tree_f16_q8_1_kernel<128, false><<<dim3(n_q, M), 256, 0, s>>>(
             q_bf16, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, d_meta, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, tree_launch_splits_for(n_kv));
         return true;
@@ -1469,7 +1484,7 @@ bool launch_gqa_tree_q8_q8_1(
             q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, d_meta, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, tree_launch_splits_for(n_kv));
         return true;
     } else if (hd == 128) {
-        enable_max_smem_carveout_once_t<1>(reinterpret_cast<const void*>(&gqa_tree_f16_q8_1_kernel<128, true>));
+        enable_max_smem_carveout_once_t<1>(reinterpret_cast<const void*>(&gqa_tree_f16_q8_1_kernel<128, true>), kTreeGqaHd128SmemBytes);
         gqa_tree_f16_q8_1_kernel<128, true><<<dim3(n_q, M), 256, 0, s>>>(
             q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, d_meta, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, tree_launch_splits_for(n_kv));
         return true;

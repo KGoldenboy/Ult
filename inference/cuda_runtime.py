@@ -16,7 +16,10 @@ import os
 import sys
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
-import torch
+try:
+    import torch
+except ImportError:  # allow import on CPU-only tooling without torch installed
+    torch = None  # type: ignore[assignment]
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 PTX_CACHE_DIR = os.environ.get("ULT_PTX_CACHE_DIR") or os.path.join(_THIS_DIR, ".ptx_cache")
@@ -41,12 +44,26 @@ def _get_ptx_cache_dir() -> str:
     return os.environ.get("ULT_PTX_CACHE_DIR") or PTX_CACHE_DIR
 
 
+def _fast_math_enabled() -> bool:
+    if os.environ.get("ULT_NVRTC_NO_FAST_MATH", "").strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    if os.environ.get("ULT_NVRTC_FAST_MATH", "").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    return True
+
+
 def _default_nvrtc_options() -> Tuple[str, ...]:
-    # NOTE: --use_fast_math is intentionally NOT enabled (numerics/fidelity invariant).
-    return (f"--gpu-architecture=compute_{_detect_gpu_arch()}",)
+    opts: List[str] = [f"--gpu-architecture=compute_{_detect_gpu_arch()}"]
+    if _fast_math_enabled():
+        opts.append("--use_fast_math")
+    return tuple(opts)
 
 
-DEFAULT_NVRTC_OPTIONS: Tuple[str, ...] = _default_nvrtc_options()
+def __getattr__(name: str):
+    # Lazy: avoids touching CUDA at import time when no GPU is present.
+    if name == "DEFAULT_NVRTC_OPTIONS":
+        return _default_nvrtc_options()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Shared header-free CUDA C++ preamble for NVRTC (no <cuda_bf16.h> needed).
 BF16_PREAMBLE = r"""
@@ -102,46 +119,53 @@ class _NvrtcApi:
 
     def __init__(self) -> None:
         torch_lib_dir = os.path.join(os.path.dirname(torch.__file__), "lib")
+        if sys.platform == "win32" and hasattr(os, "add_dll_directory") and os.path.isdir(torch_lib_dir):
+            self._dll_dir_handle = os.add_dll_directory(torch_lib_dir)
+        candidates: List[str] = []
+        # Unified search order (Linux & Windows): ULT_NVRTC_LIB -> torch/lib -> CUDA_HOME -> system paths.
+        nvrtc_override = os.environ.get("ULT_NVRTC_LIB")
+        if nvrtc_override:
+            candidates.append(nvrtc_override)
         if sys.platform == "win32":
-            if hasattr(os, "add_dll_directory") and os.path.isdir(torch_lib_dir):
-                self._dll_dir_handle = os.add_dll_directory(torch_lib_dir)
             nvrtc_path = os.path.join(torch_lib_dir, "nvrtc64_120_0.dll")
-            if not os.path.isfile(nvrtc_path):
-                matches = sorted(glob.glob(os.path.join(torch_lib_dir, "nvrtc64_*.dll")))
-                if not matches:
-                    raise FileNotFoundError(f"nvrtc64_120_0.dll not found at {nvrtc_path}")
-                nvrtc_path = matches[0]
-            dll = ctypes.WinDLL(nvrtc_path)
+            if os.path.isfile(nvrtc_path):
+                candidates.append(nvrtc_path)
+            if os.path.isdir(torch_lib_dir):
+                candidates += sorted(glob.glob(os.path.join(torch_lib_dir, "nvrtc64_*.dll")))
+            cuda_home = os.environ.get("CUDA_HOME")
+            if cuda_home:
+                for sub in ("bin", "lib64", "lib"):
+                    candidates += sorted(glob.glob(os.path.join(cuda_home, sub, "nvrtc64_*.dll")))
+            candidates.append("nvrtc64_120_0.dll")
+            loader = ctypes.WinDLL
+            lib_name = "nvrtc64_120_0.dll"
         else:
-            candidates: List[str] = []
-            # Explicit override first (CUDA 13.x dropped compute_61; use CUDA 12.x NVRTC for Pascal).
-            nvrtc_override = os.environ.get("ULT_NVRTC_LIB")
-            if nvrtc_override:
-                candidates.append(nvrtc_override)
+            if os.path.isdir(torch_lib_dir):
+                candidates += sorted(glob.glob(os.path.join(torch_lib_dir, "libnvrtc.so*")))
             cuda_home = os.environ.get("CUDA_HOME")
             if cuda_home:
                 for sub in ("lib64", "lib"):
                     candidates += sorted(glob.glob(os.path.join(cuda_home, sub, "libnvrtc.so*")))
-            if os.path.isdir(torch_lib_dir):
-                candidates += sorted(glob.glob(os.path.join(torch_lib_dir, "libnvrtc.so*")))
             candidates += [
                 "libnvrtc.so",
                 "libnvrtc.so.12",
                 "libnvrtc.so.12.4",
                 "libnvrtc.so.12.8",
             ]
-            dll = None
-            last_err: Optional[Exception] = None
-            for cand in candidates:
-                try:
-                    dll = ctypes.CDLL(cand)
-                    break
-                except OSError as exc:
-                    last_err = exc
-            if dll is None:
-                raise FileNotFoundError(
-                    f"libnvrtc.so not found (searched ULT_NVRTC_LIB, CUDA_HOME, torch lib dir {torch_lib_dir} and system paths)"
-                ) from last_err
+            loader = ctypes.CDLL
+            lib_name = "libnvrtc.so"
+        dll = None
+        last_err: Optional[Exception] = None
+        for cand in candidates:
+            try:
+                dll = loader(cand)
+                break
+            except OSError as exc:
+                last_err = exc
+        if dll is None:
+            raise FileNotFoundError(
+                f"{lib_name} not found (searched ULT_NVRTC_LIB, torch lib dir {torch_lib_dir}, CUDA_HOME and system paths)"
+            ) from last_err
         self.dll = dll
 
         dll.nvrtcGetErrorString.argtypes = [ctypes.c_int]

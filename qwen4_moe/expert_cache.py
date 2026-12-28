@@ -14,9 +14,7 @@ and `ggml_gemv_kernels.moe_batched_gemv_gguf`:
 
 from __future__ import annotations
 
-import ctypes
 import json
-import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,61 +34,6 @@ EXPERT_PROJS: Tuple[str, str, str] = (
     "ffn_up_exps.weight",
     "ffn_down_exps.weight",
 )
-
-
-def query_vram_info(device: Optional[Union[str, torch.device, int]] = None) -> Tuple[int, int]:
-    """Return `(free_bytes, total_bytes)` from `cuMemGetInfo` (`(0, 0)` if unavailable)."""
-    try:
-        if device is None:
-            idx = torch.cuda.current_device()
-        elif isinstance(device, int):
-            idx = device
-        elif isinstance(device, torch.device):
-            idx = device.index if device.index is not None else torch.cuda.current_device()
-        else:
-            s = str(device)
-            idx = int(s.split(":")[1]) if ":" in s else 0
-        free_b, total_b = torch.cuda.mem_get_info(idx)
-        return int(free_b), int(total_b)
-    except Exception:
-        pass
-    try:
-        if os.name == "nt":
-            lib = ctypes.WinDLL("nvcuda.dll")
-        else:
-            lib = ctypes.CDLL("libcuda.so.1")
-        fn = getattr(lib, "cuMemGetInfo_v2", None) or getattr(lib, "cuMemGetInfo")
-        fn.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
-        fn.restype = ctypes.c_int
-        free_b = ctypes.c_size_t(0)
-        total_b = ctypes.c_size_t(0)
-        if fn(ctypes.byref(free_b), ctypes.byref(total_b)) == 0:
-            return int(free_b.value), int(total_b.value)
-    except Exception:
-        pass
-    return 0, 0
-
-
-def compute_vram_expert_budget_bytes(
-    device: Optional[Union[str, torch.device, int]] = None,
-    requested_bytes: Optional[int] = None,
-    reserve_bytes: int = 512 * 1024 * 1024,
-    reclaimable_bytes: int = 0,
-) -> Optional[int]:
-    """Auto-size the VRAM expert budget from `cuMemGetInfo`.
-
-    Caps to the real device VRAM (so an 8 GB GPU never assumes a 12 GB RTX 3060 budget)
-    and leaves `reserve_bytes` of headroom for CUDA context/scratch allocations.
-    `reclaimable_bytes` are resident allocations that will be freed before reallocating.
-    Returns `requested_bytes` unchanged if device memory info is unavailable.
-    """
-    free_b, total_b = query_vram_info(device)
-    if total_b <= 0:
-        return int(requested_bytes) if requested_bytes is not None else None
-    usable = max(0, min(int(free_b) + int(reclaimable_bytes), int(total_b)) - int(reserve_bytes))
-    if requested_bytes is None:
-        return int(usable)
-    return int(min(int(requested_bytes), usable))
 
 
 # ---------------------------------------------------------------------------
@@ -286,21 +229,11 @@ class ZipfianExpertPlacer:
                 hot_by_layer[l_idx] = sorted(int(e) for e in order[:k_vram])
         else:
             if vram_budget_bytes is None:
-                # Default to current total VRAM expert bytes, capped to real cuMemGetInfo budget.
-                current_vram_bytes = sum(
+                # Default to current total VRAM expert bytes
+                vram_budget_bytes = sum(
                     int(layers[l_idx].routed_experts[EXPERT_PROJS[0]].n_vram) * bytes_per_exp[l_idx]
                     for l_idx in range(n_layers)
                 )
-                dev = None
-                for l_idx in range(n_layers):
-                    exps0 = layers[l_idx].routed_experts
-                    if EXPERT_PROJS[0] in exps0:
-                        dev = exps0[EXPERT_PROJS[0]].ptr_table.device
-                        break
-                auto_budget = compute_vram_expert_budget_bytes(
-                    device=dev, requested_bytes=current_vram_bytes, reclaimable_bytes=current_vram_bytes
-                )
-                vram_budget_bytes = current_vram_bytes if auto_budget is None else auto_budget
             hot_by_layer = ZipfianExpertPlacer.solve_global_knapsack(
                 freqs, bytes_per_exp, int(vram_budget_bytes)
             )
@@ -763,8 +696,6 @@ def apply_cold_tail_gating(
 
 __all__ = [
     "EXPERT_PROJS",
-    "query_vram_info",
-    "compute_vram_expert_budget_bytes",
     "ensure_expert_location_meta",
     "ZipfianExpertPlacer",
     "AsyncExpertPrefetcher",

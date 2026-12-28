@@ -63,7 +63,7 @@ struct DeviceCaps {
   bool has_dp4a() const { return cc_major > 6 || (cc_major == 6 && cc_minor >= 1); }
   bool use_cs_streaming(size_t bytes) const { return bytes > static_cast<size_t>(l2_bytes); }
 };
-ULT_API const DeviceCaps& query_device_caps(int device = 0); // cached per device via cudaDeviceGetAttribute
+ULT_API const DeviceCaps& query_device_caps(int device = -1); // cached per device via cudaDeviceGetAttribute
 ULT_API const DeviceCaps& current_device_caps();
 inline bool can_use_ampere_tc(const DeviceCaps& caps) {
     return (ULT_BUILD_HAS_AMPERE_TC != 0) && caps.has_ampere_tc();

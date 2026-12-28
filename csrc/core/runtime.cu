@@ -18,43 +18,69 @@ namespace ult {
 ULT_API const DeviceCaps& query_device_caps(int device) {
     constexpr int kMaxDevices = 64;
     struct CacheEntry {
-        std::once_flag once;
-        DeviceCaps     caps;
+        bool       initialized = false;
+        DeviceCaps caps;
     };
     static CacheEntry cache[kMaxDevices];
+    static std::mutex cache_mutex;
     static const DeviceCaps kFallback{};
 
+    if (device < 0) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return kFallback;
+        }
+        device = dev;
+    }
     if (device < 0 || device >= kMaxDevices) {
         return kFallback;
     }
     CacheEntry& entry = cache[device];
-    std::call_once(entry.once, [&entry, device]() {
-        DeviceCaps& caps = entry.caps;
-        int major = 0, minor = 0, sms = 0, l2 = 0, smem = 0, smem_optin = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess) {
-            caps.cc_major = major;
-        }
-        if (cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess) {
-            caps.cc_minor = minor;
-        }
-        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess) {
-            caps.num_sms = sms;
-        }
-        if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) == cudaSuccess) {
-            caps.l2_bytes = l2;
-        }
-        if (cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlock, device) == cudaSuccess) {
-            caps.max_smem_per_block = smem;
-        }
-        if (cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess) {
-            caps.max_smem_per_block_optin = smem_optin;
-        } else {
-            caps.max_smem_per_block_optin = caps.max_smem_per_block;
-        }
-        if (caps.max_smem_per_block_optin < caps.max_smem_per_block) {
-            caps.max_smem_per_block_optin = caps.max_smem_per_block;
-        }
-    });
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    if (entry.initialized) {
+        return entry.caps;
+    }
+    int major = 0, minor = 0, sms = 0, l2 = 0, smem = 0, smem_optin = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+        /* Do not cache failure: a transient error must not poison future queries. */
+        (void)cudaGetLastError();
+        return kFallback;
+    }
+    DeviceCaps caps;
+    caps.cc_major = major;
+    caps.cc_minor = minor;
+    bool attr_err = false;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess) {
+        caps.num_sms = sms;
+    } else {
+        attr_err = true;
+    }
+    if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) == cudaSuccess) {
+        caps.l2_bytes = l2;
+    } else {
+        attr_err = true;
+    }
+    if (cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlock, device) == cudaSuccess) {
+        caps.max_smem_per_block = smem;
+    } else {
+        attr_err = true;
+    }
+    if (cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess) {
+        caps.max_smem_per_block_optin = smem_optin;
+    } else {
+        caps.max_smem_per_block_optin = caps.max_smem_per_block;
+        attr_err = true;
+    }
+    if (caps.max_smem_per_block_optin < caps.max_smem_per_block) {
+        caps.max_smem_per_block_optin = caps.max_smem_per_block;
+    }
+    if (attr_err) {
+        (void)cudaGetLastError();
+    }
+    entry.caps = caps;
+    entry.initialized = true;
     return entry.caps;
 }
 

@@ -76,7 +76,7 @@ static void check_op(bool cond, const char* name, int& pass, int& fail) {
 }
 
 static bool skip_sm61_tc(const char* name) {
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         std::printf("  [SKIP sm_61] %s (Ampere TC kernel unavailable on sm_61)\n", name);
         return true;
     }
@@ -4762,7 +4762,7 @@ void run_wave29_tcb_warp_and_vec8_norm_exact_tests(int& pass, int& fail) {
     check_op(ok_magic, "wave29_q6k_magic_0x4b400000_exhaustive_exact", pass, fail);
 
     /* 2. Warp-independent zero-barrier TC-B Q6_K_SoA argmax & M16 GEMV bit-exact vs B=1 */
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         std::printf("  [SKIP sm_61] wave29_q6k_tcb_warp_argmax_and_m16_bit_exact (TC-B IMMA)\n");
     } else {
         bool ok_tcb = true;
@@ -5675,7 +5675,7 @@ void run_wave35_tcb_m16_and_wg2_exact_tests(int& pass, int& fail) {
     std::mt19937 rng(35036u);
     std::uniform_int_distribution<int> i8(-28, 28);
 
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         std::printf("  [SKIP sm_61] wave35_tcb_m16 (TC-B M=16 Q4_K/SwiGLU); running wg2 SWA-ring\n");
     } else {
     /* 1. Q4_K M=16 s_a_qs TC-B bit-exact vs B=1 */
@@ -6096,7 +6096,7 @@ void run_wave37_mega_fusion_exact_tests(int& pass, int& fail) {
 
 void run_wave38_exact_tests(int& pass, int& fail) {
     /* 1. TC-B Fused QKV+Gate M=16 (0-ULP bit-exact vs B=1; Q4_K V and Q6_K_SoA V). */
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         std::printf("  [SKIP sm_61] wave38_fused_qkvg_m16_tcb_exact (TC-B IMMA)\n");
     } else {
         bool ok_qkvg = true;
@@ -6241,7 +6241,7 @@ static bool run_wave41d_conv_commit_hole_case() {
 
 void run_wave41_exact_tests(int& pass, int& fail) {
     /* 41A: M=16 warp-interleaved slot rebalancing (0-ULP bit-exact vs B=1, incl. non-mult-64 & tail pass). */
-    if (!ult::query_device_caps().has_ampere_tc()) {
+    if (!ult::can_use_ampere_tc()) {
         std::printf("  [SKIP sm_61] wave41a_m16_warp_interleaved_exact (TC-B IMMA)\n");
     } else {
         bool ok_a = true;

@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-LOCK_PATH = Path(r"E:\tmp\gpu_bench.lock")
+LOCK_PATH = (
+    Path(r"E:\tmp\gpu_bench.lock")
+    if os.name == "nt"
+    else Path(tempfile.gettempdir()) / "gpu_bench.lock"
+)
 
 
 @contextmanager

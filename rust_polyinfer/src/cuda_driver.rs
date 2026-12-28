@@ -35,9 +35,10 @@ extern "system" {
 }
 
 #[cfg(unix)]
+#[cfg_attr(target_os = "linux", link(name = "dl"))]
 extern "C" {
-    fn dlopen(filename: *const i8, flags: i32) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
+    fn dlopen(filename: *const std::ffi::c_char, flags: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
     fn dlclose(handle: *mut c_void) -> i32;
 }
 
@@ -58,7 +59,7 @@ unsafe fn open_library(name: &[u8]) -> *mut c_void {
     }
     #[cfg(unix)]
     {
-        dlopen(name.as_ptr() as *const i8, RTLD_NOW)
+        dlopen(name.as_ptr() as *const std::ffi::c_char, RTLD_NOW)
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -74,7 +75,7 @@ unsafe fn get_symbol(handle: *mut c_void, name: *const i8) -> *mut c_void {
     }
     #[cfg(unix)]
     {
-        dlsym(handle, name)
+        dlsym(handle, name as *const std::ffi::c_char)
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -247,19 +248,20 @@ impl CudaDriver {
             if dll.is_null() {
                 return Err(format!("Failed to load \"{}\"", CUDA_LIB_NAME));
             }
-            let cuGraphInstantiateWithFlags =
-                load_sym_opt(dll, b"cuGraphInstantiateWithFlags\0");
-            let cuGraphInstantiate_v2 = load_sym_opt(dll, b"cuGraphInstantiate_v2\0");
-            if cuGraphInstantiateWithFlags.is_none() && cuGraphInstantiate_v2.is_none() {
-                return Err(
-                    format!(
-                        "Neither cuGraphInstantiateWithFlags nor cuGraphInstantiate_v2 found in {}",
-                        CUDA_LIB_NAME
-                    ),
-                );
-            }
-            Ok(Self {
-                _dll: dll,
+            let res = (|| -> Result<Self, String> {
+                let cuGraphInstantiateWithFlags =
+                    load_sym_opt(dll, b"cuGraphInstantiateWithFlags\0");
+                let cuGraphInstantiate_v2 = load_sym_opt(dll, b"cuGraphInstantiate_v2\0");
+                if cuGraphInstantiateWithFlags.is_none() && cuGraphInstantiate_v2.is_none() {
+                    return Err(
+                        format!(
+                            "Neither cuGraphInstantiateWithFlags nor cuGraphInstantiate_v2 found in {}",
+                            CUDA_LIB_NAME
+                        ),
+                    );
+                }
+                Ok(Self {
+                    _dll: dll,
                 cuInit: load_sym(dll, b"cuInit\0")?,
                 cuDeviceGet: load_sym(dll, b"cuDeviceGet\0")?,
                 cuDeviceGetName: load_sym(dll, b"cuDeviceGetName\0")?,
@@ -300,8 +302,13 @@ impl CudaDriver {
                 cuEventDestroy_v2: load_sym(dll, b"cuEventDestroy_v2\0")?,
                 cuEventRecord: load_sym(dll, b"cuEventRecord\0")?,
                 cuEventSynchronize: load_sym(dll, b"cuEventSynchronize\0")?,
-                cuEventElapsedTime: load_sym(dll, b"cuEventElapsedTime\0")?,
-            })
+                    cuEventElapsedTime: load_sym(dll, b"cuEventElapsedTime\0")?,
+                })
+            })();
+            if res.is_err() {
+                close_library(dll);
+            }
+            res
         }
     }
 

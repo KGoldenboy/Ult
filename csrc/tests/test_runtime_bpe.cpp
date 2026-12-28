@@ -381,8 +381,15 @@ int main(int argc, char** argv) {
     {
         const char* lfm2_path = std::getenv("ULT_LFM2_GGUF");
         const char* lfm3_path = std::getenv("ULT_LFM3_GGUF");
-        test_gguf_bpe_roundtrip(lfm2_path ? lfm2_path : "models/LFM2-350M-Q4_K_M.gguf", "bpe_lfm2_350m");
-        test_gguf_bpe_roundtrip(lfm3_path ? lfm3_path : "models/LFM3-1.7B-Q4_K_M.gguf", "bpe_lfm3_1.7b");
+#ifdef _WIN32
+        const char* lfm2_default = "E:\\lfm-bench\\LFM2-350M-Q4_K_M.gguf";
+        const char* lfm3_default = "E:\\lfm-bench\\LFM3-1.7B-Q4_K_M.gguf";
+#else
+        const char* lfm2_default = "models/LFM2-350M-Q4_K_M.gguf";
+        const char* lfm3_default = "models/LFM3-1.7B-Q4_K_M.gguf";
+#endif
+        test_gguf_bpe_roundtrip(lfm2_path ? lfm2_path : lfm2_default, "bpe_lfm2_350m");
+        test_gguf_bpe_roundtrip(lfm3_path ? lfm3_path : lfm3_default, "bpe_lfm3_1.7b");
     }
 
     extern void run_wave2a_runtime_ops_tests(int& pass, int& fail);

@@ -279,7 +279,9 @@ void ult_cubin_q4k_gemv_bf16(
     int                           n_blocks
 ) {
     constexpr int kChunkBlks = 16; /* 128 Q8_1 blocks = 4608 B shared */
-    __shared__ BlockQ8_1 s_q8[kChunkBlks * 8];
+    constexpr int kWordsPerQ8 = static_cast<int>(sizeof(BlockQ8_1) / sizeof(uint32_t));
+    static_assert(sizeof(BlockQ8_1) % sizeof(uint32_t) == 0, "BlockQ8_1 must be uint32-copyable");
+    __shared__ __align__(16) BlockQ8_1 s_q8[kChunkBlks * 8];
 
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
@@ -295,8 +297,11 @@ void ult_cubin_q4k_gemv_bf16(
         const int rem = n_blocks - b_base;
         const int chunk_blks = (rem < kChunkBlks) ? rem : kChunkBlks;
         const int n_q8 = chunk_blks << 3;
-        for (int i = tid; i < n_q8; i += kHotThreads) {
-            s_q8[i] = activations[(b_base << 3) + i];
+        const int n_words = n_q8 * kWordsPerQ8;
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(activations + (b_base << 3));
+        uint32_t* dst = reinterpret_cast<uint32_t*>(s_q8);
+        for (int i = tid; i < n_words; i += kHotThreads) {
+            dst[i] = __ldg(src + i);
         }
         __syncthreads();
         if (valid_row) {

@@ -2720,6 +2720,17 @@ __global__ void sm61_sigmoid_shim_kernel(
     }
 }
 
+__global__ void sm61_tanh_shim_kernel(
+    const float* in,
+    float*       out,
+    int          n
+) {
+    const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx < n) {
+        out[idx] = ult::ptx::tanh_approx_f32(in[idx]);
+    }
+}
+
 __global__ void sm61_magic_check_kernel(int32_t* bad) {
     const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int stride = static_cast<int>(gridDim.x * blockDim.x);
@@ -2824,7 +2835,6 @@ uint16_t sm61_cpu_f32_to_bf16(float x) {
 } /* namespace */
 
 ULT_TEST(sm61_ptx_shims_exact) {
-    const ult::DeviceCaps& caps = ult::query_device_caps();
     bool ok = true;
 
     /* 1. Software cvt_rn_bf16_f32 / cvt_rn_bf16x2_f32: NaN 0x7FC0u, Inf, +/-0, ties-to-even */
@@ -2864,7 +2874,7 @@ ULT_TEST(sm61_ptx_shims_exact) {
 
         auto check_one = [&](uint16_t got, float x) {
             if (std::isnan(x)) {
-                if (!caps.has_ampere_tc()) {
+                if (!ult::can_use_ampere_tc()) {
                     ULT_CHECK_EQ(got, static_cast<uint16_t>(0x7FC0u));
                 } else {
                     ULT_CHECK_EQ(static_cast<uint16_t>(got & 0x7FFFu), static_cast<uint16_t>(0x7FC0u));
@@ -2957,6 +2967,24 @@ ULT_TEST(sm61_ptx_shims_exact) {
                              static_cast<double>(xs[i]), static_cast<double>(got[i]), ref);
                 ok = false;
             }
+        }
+    }
+
+    /* 3b. tanh_approx_f32(-60) must saturate finite to -1.0f (no NaN on sm_61 fabsf/copysignf path) */
+    {
+        float *dx = nullptr, *do_ = nullptr;
+        ULT_CHECK(cudaMalloc(&dx, sizeof(float)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&do_, sizeof(float)) == cudaSuccess);
+        const float x = -60.0f;
+        ULT_CHECK(cudaMemcpy(dx, &x, sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        sm61_tanh_shim_kernel<<<1, 1>>>(dx, do_, 1);
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        float got = 0.0f;
+        ULT_CHECK(cudaMemcpy(&got, do_, sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+        cudaFree(dx); cudaFree(do_);
+        if (!std::isfinite(got) || got != -1.0f) {
+            std::fprintf(stderr, "  FAIL sm61 tanh_approx_f32(-60) got=%.8f\n", static_cast<double>(got));
+            ok = false;
         }
     }
 

@@ -2455,8 +2455,7 @@ ULT_API ult_status_t ult_quant_gemv_q4k_m4(
                                          dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
                                          0, cuda_stream>>>(
             weights, activations, out_bf16, out_features, n_blocks, num_tokens);
-    } else if (ult::current_device_caps().use_cs_streaming(
-                   static_cast<size_t>(out_features) * static_cast<size_t>(n_blocks) * sizeof(BlockQ4_K))) {
+    } else if (out_features >= 2048) {
         const int64_t grid_x16 = (static_cast<int64_t>(out_features) + 15) / 16;
         if (grid_x16 <= 0 || grid_x16 > 2147483647LL) return ULT_ERR_INVALID_ARG;
         gemv_q4k_m4_ktiled_kernel<<<dim3(static_cast<unsigned int>(grid_x16), 1u, 1u),

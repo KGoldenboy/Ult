@@ -61,7 +61,7 @@ static int sock_setsockopt_timeout_ms(SocketHandle s, int opt, int ms) {
     return ::setsockopt(s, SOL_SOCKET, opt, reinterpret_cast<const char*>(&to), sizeof(to));
 }
 static const char* sock_error_str() {
-    static char buf[32];
+    thread_local char buf[32];
     std::snprintf(buf, sizeof(buf), "%d", ::WSAGetLastError());
     return buf;
 }
@@ -72,7 +72,13 @@ static int sock_close(SocketHandle s) { return ::close(s); }
 static int sock_send(SocketHandle s, const char* d, int n) {
     return static_cast<int>(::send(s, d, static_cast<size_t>(n), MSG_NOSIGNAL));
 }
-static int sock_recv(SocketHandle s, char* d, int n) { return static_cast<int>(::recv(s, d, static_cast<size_t>(n), 0)); }
+static int sock_recv(SocketHandle s, char* d, int n) {
+    for (;;) {
+        const int r = static_cast<int>(::recv(s, d, static_cast<size_t>(n), 0));
+        if (r < 0 && errno == EINTR) continue;
+        return r;
+    }
+}
 static int sock_setsockopt_int(SocketHandle s, int level, int opt, int val) {
     return ::setsockopt(s, level, opt, &val, sizeof(val));
 }
@@ -83,7 +89,7 @@ static int sock_setsockopt_timeout_ms(SocketHandle s, int opt, int ms) {
     return ::setsockopt(s, SOL_SOCKET, opt, &tv, sizeof(tv));
 }
 static const char* sock_error_str() {
-    static char buf[32];
+    thread_local char buf[32];
     std::snprintf(buf, sizeof(buf), "%d", errno);
     return buf;
 }
@@ -94,6 +100,9 @@ static bool send_all(SocketHandle s, const char* data, size_t len) {
     while (sent < len) {
         const int chunk = static_cast<int>(std::min(len - sent, size_t(1u << 20)));
         const int n = sock_send(s, data + sent, chunk);
+#ifndef _WIN32
+        if (n < 0 && errno == EINTR) continue;
+#endif
         if (n <= 0) return false;
         sent += static_cast<size_t>(n);
     }
