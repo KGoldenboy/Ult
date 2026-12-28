@@ -49,6 +49,9 @@
 #ifndef ULT_BUILD_HAS_AMPERE_TC
   #define ULT_BUILD_HAS_AMPERE_TC 1
 #endif
+#ifndef ULT_BUILD_MIN_AMPERE_ARCH
+  #define ULT_BUILD_MIN_AMPERE_ARCH 80
+#endif
 
 #ifdef __cplusplus
 namespace ult {
@@ -66,7 +69,11 @@ struct DeviceCaps {
 ULT_API const DeviceCaps& query_device_caps(int device = -1); // cached per device via cudaDeviceGetAttribute
 ULT_API const DeviceCaps& current_device_caps();
 inline bool can_use_ampere_tc(const DeviceCaps& caps) {
-    return (ULT_BUILD_HAS_AMPERE_TC != 0) && caps.has_ampere_tc();
+    if (ULT_BUILD_HAS_AMPERE_TC == 0 || ULT_BUILD_MIN_AMPERE_ARCH <= 0 || !caps.has_ampere_tc()) {
+        return false;
+    }
+    const int cc = caps.cc_major * 10 + caps.cc_minor;
+    return cc >= ULT_BUILD_MIN_AMPERE_ARCH;
 }
 inline bool can_use_ampere_tc() {
     return can_use_ampere_tc(current_device_caps());

@@ -24,17 +24,22 @@ if(CMAKE_CUDA_ARCHITECTURES)
 endif()
 list(REMOVE_DUPLICATES ULT_CUDA_ARCH_LIST)
 set(ULT_BUILD_HAS_AMPERE_TC 1)
+set(ULT_BUILD_MIN_AMPERE_ARCH 0)
 if(_ult_arch_known)
     set(ULT_BUILD_HAS_AMPERE_TC 0)
     foreach(_arch IN LISTS ULT_CUDA_ARCH_LIST)
         if(_arch GREATER_EQUAL 80)
             set(ULT_BUILD_HAS_AMPERE_TC 1)
+            if(ULT_BUILD_MIN_AMPERE_ARCH EQUAL 0 OR _arch LESS ULT_BUILD_MIN_AMPERE_ARCH)
+                set(ULT_BUILD_MIN_AMPERE_ARCH "${_arch}")
+            endif()
         endif()
     endforeach()
 endif()
 if(NOT ULT_CUDA_ARCH_LIST)
     set(ULT_CUDA_ARCH_LIST "86")
     set(ULT_BUILD_HAS_AMPERE_TC 1)
+    set(ULT_BUILD_MIN_AMPERE_ARCH 86)
 endif()
 list(GET ULT_CUDA_ARCH_LIST 0 ULT_PRIMARY_ARCH)
 
@@ -88,6 +93,7 @@ if(ULT_PTXAS_VERBOSE)
 endif()
 target_compile_definitions(ult_compile_options INTERFACE
     ULT_BUILD_HAS_AMPERE_TC=${ULT_BUILD_HAS_AMPERE_TC}
+    ULT_BUILD_MIN_AMPERE_ARCH=${ULT_BUILD_MIN_AMPERE_ARCH}
 )
 
 # =============================================================================
@@ -188,7 +194,6 @@ if(NOT MSVC AND CMAKE_CUDA_HOST_COMPILER)
 endif()
 
 set(ULT_CUBIN_HDRS "")
-set(ULT_BARE_CUBIN_DEFS "")
 foreach(ULT_ARCH IN LISTS ULT_CUDA_ARCH_LIST)
     set(ULT_HOT_CUBIN "${CMAKE_BINARY_DIR}/bin/ult_hot_sm${ULT_ARCH}.cubin")
     set(ULT_CUBIN_HDR "${CMAKE_BINARY_DIR}/generated/ult_cubin_sm${ULT_ARCH}_embedded.hpp")
@@ -226,13 +231,25 @@ foreach(ULT_ARCH IN LISTS ULT_CUDA_ARCH_LIST)
         VERBATIM
     )
     list(APPEND ULT_CUBIN_HDRS "${ULT_CUBIN_HDR}")
-    list(APPEND ULT_BARE_CUBIN_DEFS "ULT_HAS_CUBIN_SM${ULT_ARCH}=1")
 endforeach()
+
+set(ULT_CUBIN_REGISTRY "${CMAKE_BINARY_DIR}/generated/ult_cubin_registry.hpp")
+set(_ult_cubin_registry "#pragma once\n#include <cstddef>\n")
+foreach(ULT_ARCH IN LISTS ULT_CUDA_ARCH_LIST)
+    string(APPEND _ult_cubin_registry "#include \"ult_cubin_sm${ULT_ARCH}_embedded.hpp\"\n")
+endforeach()
+string(APPEND _ult_cubin_registry "namespace ult::bin {\nstruct EmbeddedCubin {\n    int arch;\n    const void* data;\n    size_t size;\n    const char* sha256;\n};\ninline constexpr EmbeddedCubin kEmbeddedCubins[] = {\n")
+foreach(ULT_ARCH IN LISTS ULT_CUDA_ARCH_LIST)
+    string(APPEND _ult_cubin_registry "    {${ULT_ARCH}, kUltCubinSm${ULT_ARCH}, kUltCubinSm${ULT_ARCH}Size, kUltCubinSm${ULT_ARCH}Sha256},\n")
+endforeach()
+string(APPEND _ult_cubin_registry "};\n} // namespace ult::bin\n")
+file(WRITE "${ULT_CUBIN_REGISTRY}" "${_ult_cubin_registry}")
 
 add_executable(ult_bare_bench
     csrc/bin_engine/ult_driver_engine.cpp
     csrc/bin_engine/ult_bare_bench.cpp
     ${ULT_CUBIN_HDRS}
+    ${ULT_CUBIN_REGISTRY}
 )
 target_include_directories(ult_bare_bench PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -242,11 +259,6 @@ target_include_directories(ult_bare_bench PRIVATE
 target_compile_options(ult_bare_bench PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/W4 /O2 /permissive- /Zc:__cplusplus>
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -O2>
-)
-target_compile_definitions(ult_bare_bench PRIVATE
-    ULT_CUBIN_ARCH="${ULT_PRIMARY_ARCH}"
-    ULT_CUBIN_PRIMARY_HEADER="ult_cubin_sm${ULT_PRIMARY_ARCH}_embedded.hpp"
-    ${ULT_BARE_CUBIN_DEFS}
 )
 if(WIN32)
     target_link_libraries(ult_bare_bench PRIVATE kernel32)

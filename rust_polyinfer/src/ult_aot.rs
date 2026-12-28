@@ -331,15 +331,22 @@ impl UltAotLib {
 
     /// Dynamically load the AOT `ult_kernels` library from an explicit filesystem path.
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
-        let path_str = path
+        let resolved = if path.is_relative() {
+            env::current_dir()
+                .map_err(|e| format!("Failed to resolve library path `{}`: {}", path.display(), e))?
+                .join(path)
+        } else {
+            path.to_path_buf()
+        };
+        let path_str = resolved
             .to_str()
-            .ok_or_else(|| format!("Non-UTF-8 library path: {}", path.display()))?;
+            .ok_or_else(|| format!("Non-UTF-8 library path: {}", resolved.display()))?;
         let c_path = CString::new(path_str)
-            .map_err(|_| format!("Library path contains NUL byte: {}", path.display()))?;
+            .map_err(|_| format!("Library path contains NUL byte: {}", resolved.display()))?;
 
         let dll = unsafe { open_library(c_path.as_ptr()) };
         if dll.is_null() {
-            return Err(format!("Failed to load library `{}`", path.display()));
+            return Err(format!("Failed to load library `{}`", resolved.display()));
         }
 
         let res = unsafe {

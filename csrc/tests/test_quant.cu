@@ -251,6 +251,25 @@ double cpu_dot_q4_1(const BlockQ4_1& blk, const BlockQ8_1& bq) {
 
 } /* namespace */
 
+ULT_TEST(platform_ampere_tc_requires_compatible_build_image) {
+    ult::DeviceCaps caps{};
+    caps.cc_major = 6;
+    caps.cc_minor = 1;
+    ULT_CHECK(!ult::can_use_ampere_tc(caps));
+#if defined(ULT_BUILD_HAS_AMPERE_TC) && ULT_BUILD_HAS_AMPERE_TC && \
+    defined(ULT_BUILD_MIN_AMPERE_ARCH) && ULT_BUILD_MIN_AMPERE_ARCH > 0
+    caps.cc_major = 8; caps.cc_minor = 0;
+    ULT_CHECK(ult::can_use_ampere_tc(caps) == (80 >= ULT_BUILD_MIN_AMPERE_ARCH));
+    caps.cc_major = 8; caps.cc_minor = 6;
+    ULT_CHECK(ult::can_use_ampere_tc(caps) == (86 >= ULT_BUILD_MIN_AMPERE_ARCH));
+    caps.cc_major = 9; caps.cc_minor = 0;
+    ULT_CHECK(ult::can_use_ampere_tc(caps) == (90 >= ULT_BUILD_MIN_AMPERE_ARCH));
+#else
+    caps.cc_major = 8; caps.cc_minor = 6;
+    ULT_CHECK(!ult::can_use_ampere_tc(caps));
+#endif
+}
+
 /* =========================================================================
  * TEST 1: Q8_1 Quantizer (Parity + NaN/Inf Clamping + Live GB/s)
  * ========================================================================= */

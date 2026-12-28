@@ -64,9 +64,15 @@ __global__ void quantize_bf16_to_q8_1_kernel(
     BlockQ8_1* dst = out_q8_1 + static_cast<int64_t>(row) * static_cast<int64_t>(nb_k) + kb;
     dst->qs[lane] = static_cast<int8_t>(q);
     if (lane == 0) {
-        const uint32_t ds = static_cast<uint32_t>(ult::f32_to_f16(d_sc)) |
-                            (static_cast<uint32_t>(ult::f32_to_f16(d_sc * static_cast<float>(q_sum))) << 16);
-        *reinterpret_cast<uint32_t*>(&dst->d_f16) = ds;
+        const uint16_t lo = ult::f32_to_f16(d_sc);
+        const uint16_t hi = ult::f32_to_f16(d_sc * static_cast<float>(q_sum));
+        if ((reinterpret_cast<uintptr_t>(&dst->d_f16) & 3u) == 0u) {
+            const uint32_t ds = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+            *reinterpret_cast<uint32_t*>(&dst->d_f16) = ds;
+        } else {
+            dst->d_f16 = lo;
+            dst->s_f16 = hi;
+        }
     }
 }
 

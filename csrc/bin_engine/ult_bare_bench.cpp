@@ -1,16 +1,5 @@
 #include "ult_driver_engine.hpp"
-#ifndef ULT_CUBIN_ARCH
-#define ULT_CUBIN_ARCH "86"
-#endif
-#if defined(ULT_HAS_CUBIN_SM61)
-#  include "ult_cubin_sm61_embedded.hpp"
-#endif
-#if defined(ULT_HAS_CUBIN_SM86)
-#  include "ult_cubin_sm86_embedded.hpp"
-#endif
-#if !defined(ULT_HAS_CUBIN_SM61) && !defined(ULT_HAS_CUBIN_SM86)
-#  include ULT_CUBIN_PRIMARY_HEADER
-#endif
+#include "ult_cubin_registry.hpp"
 
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -184,35 +173,39 @@ int main(int argc, char** argv) {
         return 1;
     }
     const int cc = cc_major * 10 + cc_minor;
-    const void* cubin_image = nullptr;
-    size_t cubin_size = 0;
-    const char* cubin_sha = nullptr;
-    const char* cubin_arch = nullptr;
-    if (cc >= 80) {
-#if defined(ULT_HAS_CUBIN_SM86)
-        cubin_image = ult::bin::kUltCubinSm86;
-        cubin_size  = ult::bin::kUltCubinSm86Size;
-        cubin_sha   = ult::bin::kUltCubinSm86Sha256;
-        cubin_arch  = "86";
-#else
-        std::fprintf(stderr, "FATAL: GPU is sm_%d%d but this build has no embedded sm_86 CUBIN\n", cc_major, cc_minor);
-        return 1;
-#endif
-    } else if (cc == 61) {
-#if defined(ULT_HAS_CUBIN_SM61)
-        cubin_image = ult::bin::kUltCubinSm61;
-        cubin_size  = ult::bin::kUltCubinSm61Size;
-        cubin_sha   = ult::bin::kUltCubinSm61Sha256;
-        cubin_arch  = "61";
-#else
-        std::fprintf(stderr, "FATAL: GPU is sm_61 but this build has no embedded sm_61 CUBIN\n");
-        return 1;
-#endif
-    } else {
-        std::fprintf(stderr, "FATAL: Unsupported GPU compute capability sm_%d%d (need sm_61 or sm_80+)\n",
+    const ult::bin::EmbeddedCubin* selected = nullptr;
+    for (const auto& img : ult::bin::kEmbeddedCubins) {
+        if (img.arch == cc) {
+            selected = &img;
+            break;
+        }
+    }
+    if (!selected) {
+        /* Binary compatibility is limited to the same major compute capability. */
+        const int major = cc / 10;
+        for (const auto& img : ult::bin::kEmbeddedCubins) {
+            if ((img.arch / 10) == major && img.arch <= cc &&
+                (selected == nullptr || img.arch > selected->arch)) {
+                selected = &img;
+            }
+        }
+    }
+    if (!selected) {
+        std::fprintf(stderr,
+                     "FATAL: GPU is sm_%d%d but this build embeds no compatible CUBIN (available:",
                      cc_major, cc_minor);
+        for (const auto& img : ult::bin::kEmbeddedCubins) {
+            std::fprintf(stderr, " sm_%d", img.arch);
+        }
+        std::fprintf(stderr, ")\n");
         return 1;
     }
+    const void* cubin_image = selected->data;
+    const size_t cubin_size = selected->size;
+    const char* cubin_sha = selected->sha256;
+    char cubin_arch_buf[16];
+    std::snprintf(cubin_arch_buf, sizeof(cubin_arch_buf), "%d", selected->arch);
+    const char* cubin_arch = cubin_arch_buf;
 
     double load_us = 0.0;
     if (!eng.load_embedded_cubin(cubin_image, cubin_size, &load_us)) {
