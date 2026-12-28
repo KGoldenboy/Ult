@@ -11,7 +11,7 @@ Measures:
   3. **Multi-Context Sweep (`512 / 32K / 128K`)** + VRAM (`GiB`) + Pinned RAM (`GiB`).
   4. **W2_G128 v3 vs v2 Numerical Equivalence Unit Test (`cos > 0.9999`)**.
 
-Saves full JSON report to `E:\\polynomial-for-AI\\qwen4_moe\\qwen4_wave25_fastload_results.json`.
+Saves full JSON report to `qwen4_wave25_fastload_results.json`.
 """
 
 from __future__ import annotations
@@ -27,9 +27,10 @@ import shutil
 import sys
 from typing import Any, Dict, List
 
-os.environ.setdefault("TMP", r"E:\tmp")
-os.environ.setdefault("TEMP", r"E:\tmp")
-os.environ.setdefault("HF_HOME", r"E:\hf_cache")
+if os.name == "nt":
+    os.environ.setdefault("TMP", r"E:\tmp")
+    os.environ.setdefault("TEMP", r"E:\tmp")
+    os.environ.setdefault("HF_HOME", r"E:\hf_cache")
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:

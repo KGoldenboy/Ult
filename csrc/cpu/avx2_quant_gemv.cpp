@@ -475,7 +475,8 @@ void gemv_w2_g128_avx2(
         return;
     }
     const int n_g128 = in_features / 128;
-    const int nt = std::max(1, std::min(num_threads, out_features));
+    const int hw_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    const int nt = std::max(1, std::min({num_threads, out_features, hw_threads}));
     if (nt == 1) {
         run_w2_rows_avx2(weights, activations, out_f32, 0, out_features, n_g128);
         return;
@@ -511,7 +512,8 @@ void gemv_q4k_avx2(
         return;
     }
     const int n_blocks = in_features / 256;
-    const int nt = std::max(1, std::min(num_threads, out_features));
+    const int hw_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    const int nt = std::max(1, std::min({num_threads, out_features, hw_threads}));
     if (nt == 1) {
         run_q4k_rows_avx2(weights, activations, out_f32, 0, out_features, n_blocks);
         return;

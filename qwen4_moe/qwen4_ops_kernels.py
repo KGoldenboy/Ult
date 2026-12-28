@@ -1,7 +1,7 @@
 """Custom sm_86 (RTX 3060) NVRTC 12.4 CUDA Megakernels for Qwen4-35B-A3B (`qwen4exp.cpp`).
 
 Zero external headers, 100% `torch.cuda.CUDAGraph`-safe, reuses
-`E:\\polynomial-for-AI\\inference\\cuda_runtime.py` with PTX cache on `E:`.
+`cuda_runtime.py` with PTX cache on `E:`.
 
 Implemented fused ops (matching `E:\\llama-src\\src\\models\\qwen4exp.cpp` line-for-line):
 1. 4-Branch Hyper-Connection: `hc_rms_norm`, `hc_mix_pre`, `hc_combine_post`
@@ -24,13 +24,13 @@ from typing import List, Optional, Sequence, Tuple
 
 import torch
 
-_INFERENCE_DIR = r"E:\polynomial-for-AI\inference"
+_INFERENCE_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "inference"))
 if _INFERENCE_DIR not in sys.path:
     sys.path.insert(0, _INFERENCE_DIR)
 
 from cuda_runtime import CudaModule, compile_and_load  # noqa: E402
 
-QWEN4_PTX_CACHE_DIR = r"E:\polynomial-for-AI\qwen4_moe\.ptx_cache"
+QWEN4_PTX_CACHE_DIR = os.environ.get("ULT_PTX_CACHE_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ptx_cache")
 
 _QWEN4_OPS_CUDA_SRC = r"""
 // ============================================================================

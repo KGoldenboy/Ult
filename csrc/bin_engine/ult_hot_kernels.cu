@@ -204,6 +204,47 @@ void ult_cubin_w4a16_swiglu_bf16(
     }
 }
 
+__device__ __forceinline__ float q4k_chunk64_dot(
+    const BlockQ4_K* __restrict__ blk,
+    int                           c,
+    const BlockQ8_1* __restrict__ bq0,
+    const BlockQ8_1* __restrict__ bq1
+) {
+    float d = 0.0f, dmin = 0.0f;
+    uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
+    ult::quant::q4k_load_header_u4_cs(blk, d, dmin, d03, m03, d47, m47);
+    const int shift0 = (c & 1) * 16;
+    const int shift1 = shift0 + 8;
+    const uint32_t d_pack = (c < 2) ? d03 : d47;
+    const uint32_t m_pack = (c < 2) ? m03 : m47;
+    const float sc0 = ult::quant::q4k_u8_to_f32_shift(d_pack, shift0);
+    const float sc1 = ult::quant::q4k_u8_to_f32_shift(d_pack, shift1);
+    const float mn0 = ult::quant::q4k_u8_to_f32_shift(m_pack, shift0);
+    const float mn1 = ult::quant::q4k_u8_to_f32_shift(m_pack, shift1);
+
+    const uint8_t* qs_ptr = blk->qs + c * 32;
+    const uint4 v0 = ult::quant::ldg_u4_cs_exact(qs_ptr);
+    const uint4 v1 = ult::quant::ldg_u4_cs_exact(qs_ptr + 16);
+    const int32_t* x0 = reinterpret_cast<const int32_t*>(bq0->qs);
+    const int32_t* x1 = reinterpret_cast<const int32_t*>(bq1->qs);
+    const uint32_t q0[8] = { v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w };
+    int32_t dot0 = 0;
+    int32_t dot1 = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        dot0 = ult::quant::dp4a(static_cast<int32_t>(q0[k] & 0x0F0F0F0Fu), x0[k], dot0);
+        dot1 = ult::quant::dp4a(static_cast<int32_t>((q0[k] >> 4) & 0x0F0F0F0Fu), x1[k], dot1);
+    }
+    const float dx0 = ult::f16_to_f32(bq0->d_f16);
+    const float sx0 = ult::f16_to_f32(bq0->s_f16);
+    const float dx1 = ult::f16_to_f32(bq1->d_f16);
+    const float sx1 = ult::f16_to_f32(bq1->s_f16);
+    const float sum_d = fmaf(sc0 * dx0, ult::quant::q4k_i32_to_f32_magic(dot0),
+                             sc1 * dx1 * ult::quant::q4k_i32_to_f32_magic(dot1));
+    const float sum_m = fmaf(mn0, sx0, mn1 * sx1);
+    return fmaf(d, sum_d, -dmin * sum_m);
+}
+
 extern "C" __global__ __launch_bounds__(kHotThreads, 6)
 void ult_cubin_q4k_gemv_bf16(
     const BlockQ4_K* __restrict__ weights,
@@ -212,19 +253,37 @@ void ult_cubin_q4k_gemv_bf16(
     int                           out_features,
     int                           n_blocks
 ) {
-    const int warp_id = static_cast<int>(threadIdx.x) >> 5;
-    const int lane    = static_cast<int>(threadIdx.x) & 31;
+    constexpr int kChunkBlks = 16; /* 128 Q8_1 blocks = 4608 B shared */
+    __shared__ BlockQ8_1 s_q8[kChunkBlks * 8];
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
     const int row     = static_cast<int>(blockIdx.x) * kHotWarps + warp_id;
-    if (row >= out_features) {
-        return;
-    }
-    const BlockQ4_K* row_w = weights + static_cast<size_t>(row) * static_cast<size_t>(n_blocks);
+    const bool valid_row = (row < out_features);
+    const int b_lane = lane >> 2;
+    const int c      = lane & 3;
+    const BlockQ4_K* row_w = weights + static_cast<size_t>(valid_row ? row : 0) *
+                                      static_cast<size_t>(n_blocks);
     float acc = 0.0f;
-    for (int b = lane; b < n_blocks; b += 32) {
-        acc += ult::quant::vecdot_q4_k_q8_1(row_w + b, activations + (b << 3));
+    for (int b_base = 0; b_base < n_blocks; b_base += kChunkBlks) {
+        const int rem = n_blocks - b_base;
+        const int chunk_blks = (rem < kChunkBlks) ? rem : kChunkBlks;
+        const int n_q8 = chunk_blks << 3;
+        for (int i = tid; i < n_q8; i += kHotThreads) {
+            s_q8[i] = activations[(b_base << 3) + i];
+        }
+        __syncthreads();
+        if (valid_row) {
+            for (int b = b_lane; b < chunk_blks; b += 8) {
+                const BlockQ8_1* bq0 = s_q8 + ((b << 3) + (2 * c));
+                acc += q4k_chunk64_dot(row_w + b_base + b, c, bq0, bq0 + 1);
+            }
+        }
+        __syncthreads();
     }
     acc = ult::warp_reduce_sum(acc);
-    if (lane == 0) {
+    if (lane == 0 && valid_row) {
         out_bf16[row] = ult::f32_to_bf16(acc);
     }
 }

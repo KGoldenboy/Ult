@@ -159,7 +159,7 @@ ULT_TEST(device_info_query) {
         static_cast<double>(info.total_global_mem) / (1024.0 * 1024.0 * 1024.0));
 
     ULT_CHECK_EQ(info.device_id, 0);
-    ULT_CHECK(info.sm_major >= 8);
+    ULT_CHECK(info.sm_major >= 6); /* sm_61+ (Pascal GP104) supported */
     ULT_CHECK(info.multiprocessor_count > 0);
     ULT_CHECK_EQ(info.warp_size, 32);
     ULT_CHECK(info.total_global_mem > 0u);

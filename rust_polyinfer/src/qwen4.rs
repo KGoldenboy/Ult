@@ -5,12 +5,13 @@
 //! Frees ~450-500 MB PyTorch CUDA context VRAM -> +40 MORE Zipfian hot experts/layer in VRAM
 //! (~205-210/256 = 99.5%+ VRAM hit rate!) with < 5 us host launch overhead!
 
-#![allow(dead_code)]
+#![allow(dead_code, non_snake_case)]
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{
@@ -32,6 +33,7 @@ struct Win32Overlapped {
     h_event: *mut c_void,
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateFileW(
@@ -66,6 +68,32 @@ extern "system" {
     fn VirtualFree(lp_address: *mut c_void, dw_size: usize, dw_free_type: u32) -> i32;
 }
 
+#[cfg(not(windows))]
+unsafe fn CreateFileW(
+    _lp_file_name: *const u16, _dw_desired_access: u32, _dw_share_mode: u32,
+    _lp_security_attributes: *mut c_void, _dw_creation_disposition: u32,
+    _dw_flags_and_attributes: u32, _h_template_file: *mut c_void,
+) -> *mut c_void { WIN32_INVALID_HANDLE as *mut c_void }
+#[cfg(not(windows))]
+unsafe fn ReadFile(
+    _h_file: *mut c_void, _lp_buffer: *mut c_void, _n_number_of_bytes_to_read: u32,
+    _lp_number_of_bytes_read: *mut u32, _lp_overlapped: *mut Win32Overlapped,
+) -> i32 { 0 }
+#[cfg(not(windows))]
+unsafe fn SetFilePointerEx(
+    _h_file: *mut c_void, _li_distance_to_move: i64,
+    _lp_new_file_pointer: *mut i64, _dw_move_method: u32,
+) -> i32 { 0 }
+#[cfg(not(windows))]
+unsafe fn CloseHandle(_h_object: *mut c_void) -> i32 { 0 }
+#[cfg(not(windows))]
+unsafe fn VirtualAlloc(
+    _lp_address: *mut c_void, _dw_size: usize,
+    _fl_allocation_type: u32, _fl_protect: u32,
+) -> *mut c_void { std::ptr::null_mut() }
+#[cfg(not(windows))]
+unsafe fn VirtualFree(_lp_address: *mut c_void, _dw_size: usize, _dw_free_type: u32) -> i32 { 0 }
+
 const WIN32_MEM_COMMIT_RESERVE: u32 = 0x3000;
 const WIN32_PAGE_READWRITE: u32 = 0x04;
 const WIN32_MEM_RELEASE: u32 = 0x8000;
@@ -78,8 +106,16 @@ const WIN32_FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
 const WIN32_FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
 const WIN32_INVALID_HANDLE: isize = -1;
 
+#[cfg(windows)]
 fn path_to_wide_null(path: &Path) -> Vec<u16> {
     let mut w: Vec<u16> = path.as_os_str().encode_wide().collect();
+    w.push(0);
+    w
+}
+
+#[cfg(not(windows))]
+fn path_to_wide_null(path: &Path) -> Vec<u16> {
+    let mut w: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
     w.push(0);
     w
 }

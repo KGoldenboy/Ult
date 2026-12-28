@@ -8,6 +8,7 @@
 #include <cmath>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -377,8 +378,12 @@ int main(int argc, char** argv) {
         check(idx_ms < 50.0 && nc4 == 1 && best4 == 12 && cand4 == 99999 && n3_promotes_m8,
               "pulse_v4_64k_speed_backext_and_n3_m8");
     }
-    test_gguf_bpe_roundtrip("E:\\lfm-bench\\LFM2-350M-Q4_K_M.gguf", "bpe_lfm2_350m");
-    test_gguf_bpe_roundtrip("E:\\lfm-bench\\LFM3-1.7B-Q4_K_M.gguf", "bpe_lfm3_1.7b");
+    {
+        const char* lfm2_path = std::getenv("ULT_LFM2_GGUF");
+        const char* lfm3_path = std::getenv("ULT_LFM3_GGUF");
+        test_gguf_bpe_roundtrip(lfm2_path ? lfm2_path : "models/LFM2-350M-Q4_K_M.gguf", "bpe_lfm2_350m");
+        test_gguf_bpe_roundtrip(lfm3_path ? lfm3_path : "models/LFM3-1.7B-Q4_K_M.gguf", "bpe_lfm3_1.7b");
+    }
 
     extern void run_wave2a_runtime_ops_tests(int& pass, int& fail);
     run_wave2a_runtime_ops_tests(g_pass, g_fail);
@@ -462,6 +467,8 @@ int main(int argc, char** argv) {
     run_wave48_exact_tests(g_pass, g_fail);
     extern void run_wave50_exact_tests(int& pass, int& fail);
     run_wave50_exact_tests(g_pass, g_fail);
+    extern void run_sm61_dp4a_prefill_and_q8kv_exact_tests(int& pass, int& fail);
+    run_sm61_dp4a_prefill_and_q8kv_exact_tests(g_pass, g_fail);
 
     /* Wave 32 (v0.2.33): Zero-alloc Sampler::sample_bf16 exact parity & Ult-Pulse v5 backoff/n1 gate */
     {

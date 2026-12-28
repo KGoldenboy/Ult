@@ -19,7 +19,7 @@ using CUdeviceptr = uint64_t;
 
 static constexpr CUresult kCudaSuccess = 0;
 
-/* Pure Win32 nvcuda.dll Driver API runtime — ZERO cudart64_*.dll, ZERO NVRTC, ZERO Python! */
+/* Pure Driver API runtime (nvcuda.dll on Windows, libcuda.so.1 on Linux) — ZERO cudart, ZERO NVRTC, ZERO Python! */
 class DriverEngine {
 public:
     DriverEngine() = default;

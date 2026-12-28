@@ -11,20 +11,25 @@ namespace ult {
 namespace attn {
 
 __device__ __forceinline__ int32_t safe_dp4a_s32(int32_t a, int32_t b, int32_t c) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_DP4A
     return ult::ptx::dp4a_s32(a, b, c);
 #else
-    (void)a; (void)b;
-    return c;
+    int32_t sum = c;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int32_t av = static_cast<int8_t>((a >> (i * 8)) & 0xFF);
+        const int32_t bv = static_cast<int8_t>((b >> (i * 8)) & 0xFF);
+        sum += av * bv;
+    }
+    return sum;
 #endif
 }
 
 __device__ __forceinline__ uint4 safe_ldg_u4(const void* ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && ULT_HAS_DP4A
     return ult::ptx::ldg_u4(ptr);
 #else
-    (void)ptr;
-    return make_uint4(0u, 0u, 0u, 0u);
+    return *reinterpret_cast<const uint4*>(ptr);
 #endif
 }
 
@@ -885,26 +890,37 @@ ULT_API ult_status_t ult_attn_gqa_paged_splitk_i8(
         return ULT_ERR_INVALID_ARG;
     }
 
+    int device_id = 0;
+    if (cudaGetDevice(&device_id) != cudaSuccess) {
+        return ULT_ERR_CUDA;
+    }
+    /* Split count scales with the actual SM count (20 on GTX 1080, 28 on RTX 3060). */
+    const ult::DeviceCaps& caps = ult::query_device_caps(device_id);
+    int effective_splits = num_splits;
+    if (caps.num_sms > 0 && effective_splits > caps.num_sms) {
+        effective_splits = caps.num_sms;
+    }
+
     const cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
     const dim3 grid1(static_cast<unsigned int>(num_kv_heads),
-                     static_cast<unsigned int>(num_splits), 1u);
+                     static_cast<unsigned int>(effective_splits), 1u);
     const dim3 block1(256u, 1u, 1u);
 
     if (head_dim == 64) {
         ult::attn::gqa_paged_splitk_stage1_i8_kernel<64><<<grid1, block1, 0, cu_stream>>>(
             q_bf16, k_cache_i8, v_cache_i8, k_scale_f32, v_scale_f32, block_table,
             partial_out, partial_m, partial_l,
-            num_q_heads, num_kv_heads, page_size, seq_len, num_splits, scale);
+            num_q_heads, num_kv_heads, page_size, seq_len, effective_splits, scale);
     } else if (head_dim == 128) {
         ult::attn::gqa_paged_splitk_stage1_i8_kernel<128><<<grid1, block1, 0, cu_stream>>>(
             q_bf16, k_cache_i8, v_cache_i8, k_scale_f32, v_scale_f32, block_table,
             partial_out, partial_m, partial_l,
-            num_q_heads, num_kv_heads, page_size, seq_len, num_splits, scale);
+            num_q_heads, num_kv_heads, page_size, seq_len, effective_splits, scale);
     } else if (head_dim == 256) {
         ult::attn::gqa_paged_splitk_stage1_i8_kernel<256><<<grid1, block1, 0, cu_stream>>>(
             q_bf16, k_cache_i8, v_cache_i8, k_scale_f32, v_scale_f32, block_table,
             partial_out, partial_m, partial_l,
-            num_q_heads, num_kv_heads, page_size, seq_len, num_splits, scale);
+            num_q_heads, num_kv_heads, page_size, seq_len, effective_splits, scale);
     } else {
         return ULT_ERR_UNSUPPORTED;
     }
@@ -916,7 +932,7 @@ ULT_API ult_status_t ult_attn_gqa_paged_splitk_i8(
     const dim3 grid2(static_cast<unsigned int>(num_q_heads), 1u, 1u);
     const dim3 block2(256u, 1u, 1u);
     ult::attn::gqa_paged_splitk_stage2_kernel<<<grid2, block2, 0, cu_stream>>>(
-        partial_out, partial_m, partial_l, out_bf16, head_dim, num_splits);
+        partial_out, partial_m, partial_l, out_bf16, head_dim, effective_splits);
 
     return (cudaGetLastError() == cudaSuccess) ? ULT_OK : ULT_ERR_CUDA;
 }

@@ -1,5 +1,16 @@
 #include "ult_driver_engine.hpp"
-#include "ult_cubin_sm86_embedded.hpp"
+#ifndef ULT_CUBIN_ARCH
+#define ULT_CUBIN_ARCH "86"
+#endif
+#if defined(__has_include)
+#  if __has_include("ult_cubin_sm61_embedded.hpp")
+#    include "ult_cubin_sm61_embedded.hpp"
+#  else
+#    include "ult_cubin_sm86_embedded.hpp"
+#  endif
+#else
+#  include "ult_cubin_sm86_embedded.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -121,7 +132,7 @@ int main(int argc, char** argv) {
 
     double load_us = 0.0;
     if (!eng.load_embedded_cubin(ult::bin::kUltCubinSm86, ult::bin::kUltCubinSm86Size, &load_us)) {
-        std::fprintf(stderr, "FATAL: Failed to load embedded sm_86 CUBIN ELF\n");
+        std::fprintf(stderr, "FATAL: Failed to load embedded sm_" ULT_CUBIN_ARCH " CUBIN ELF\n");
         return 1;
     }
 
@@ -137,7 +148,7 @@ int main(int argc, char** argv) {
     auto st = eng.create_stream();
 
     std::printf("===================================================================================\n");
-    std::printf("ult Bare-Metal Raw sm_86 CUBIN Machine-Code Engine (ZERO cudart, ZERO NVRTC)\n");
+    std::printf("ult Bare-Metal Raw sm_" ULT_CUBIN_ARCH " CUBIN Machine-Code Engine (ZERO cudart, ZERO NVRTC)\n");
     std::printf("GPU: %s (%d SMs) | CUBIN: %zu bytes | SHA256: %.16s... | Cold load: %.1f us\n",
                 eng.device_name(), eng.device_sms(), ult::bin::kUltCubinSm86Size,
                 ult::bin::kUltCubinSm86Sha256, load_us);
@@ -391,6 +402,6 @@ int main(int argc, char** argv) {
         ofs << "  \"q4k_gemv_direct_gb_s\": " << q_gb << "\n";
         ofs << "}\n";
     }
-    std::printf("PASS: Zero-cudart raw sm_86 CUBIN engine verified!\n");
+    std::printf("PASS: Zero-cudart raw sm_" ULT_CUBIN_ARCH " CUBIN engine verified!\n");
     return 0;
 }

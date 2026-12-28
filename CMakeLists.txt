@@ -1,5 +1,12 @@
 cmake_minimum_required(VERSION 3.24)
 
+set(ULT_CUDA_ARCH "86" CACHE STRING "CUDA target architecture(s): 61, 86, or 61;86")
+option(ULT_PTXAS_VERBOSE "Pass -Xptxas=-v to CUDA compilations" OFF)
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+    # "86" emits both sm_86 SASS and compute_86 PTX for forward JIT (RTX 30/40/50)
+    set(CMAKE_CUDA_ARCHITECTURES "${ULT_CUDA_ARCH}")
+endif()
+
 project(ult VERSION 0.2.63 LANGUAGES CXX CUDA)
 
 # =============================================================================
@@ -13,9 +20,12 @@ set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
 
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
-    # "86" emits both sm_86 SASS and compute_86 PTX for forward JIT (RTX 30/40/50)
-    set(CMAKE_CUDA_ARCHITECTURES "86")
+set(ULT_PRIMARY_ARCH "86")
+if(CMAKE_CUDA_ARCHITECTURES)
+    list(GET CMAKE_CUDA_ARCHITECTURES 0 ULT_PRIMARY_ARCH)
+    if(NOT ULT_PRIMARY_ARCH MATCHES "^[0-9]+$")
+        set(ULT_PRIMARY_ARCH "86")
+    endif()
 endif()
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -44,6 +54,14 @@ else()
     target_compile_options(ult_compile_options INTERFACE
         $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
         $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>
+    )
+    if(UNIX)
+        target_link_libraries(ult_compile_options INTERFACE pthread dl)
+    endif()
+endif()
+if(ULT_PTXAS_VERBOSE)
+    target_compile_options(ult_compile_options INTERFACE
+        $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas=-v>
     )
 endif()
 
@@ -139,14 +157,19 @@ target_compile_options(ult_bin2h PRIVATE
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -O2>
 )
 
-set(ULT_HOT_CUBIN "${CMAKE_BINARY_DIR}/bin/ult_hot_sm86.cubin")
-set(ULT_CUBIN_HDR "${CMAKE_BINARY_DIR}/generated/ult_cubin_sm86_embedded.hpp")
+set(ULT_HOT_CUBIN "${CMAKE_BINARY_DIR}/bin/ult_hot_sm${ULT_PRIMARY_ARCH}.cubin")
+set(ULT_CUBIN_HDR "${CMAKE_BINARY_DIR}/generated/ult_cubin_sm${ULT_PRIMARY_ARCH}_embedded.hpp")
+set(ULT_CUBIN_CCBIN "")
+if(NOT MSVC AND CMAKE_CUDA_HOST_COMPILER)
+    set(ULT_CUBIN_CCBIN "-ccbin=${CMAKE_CUDA_HOST_COMPILER}")
+endif()
 
 add_custom_command(
     OUTPUT "${ULT_HOT_CUBIN}"
     COMMAND "${CMAKE_CUDA_COMPILER}"
-        -cubin -arch=sm_86 -std=c++20 -O3
+        -cubin -arch=sm_${ULT_PRIMARY_ARCH} -std=c++20 -O3
         --ptxas-options=-v
+        ${ULT_CUBIN_CCBIN}
         -allow-unsupported-compiler
         -I "${CMAKE_CURRENT_SOURCE_DIR}/include"
         -c "${CMAKE_CURRENT_SOURCE_DIR}/csrc/bin_engine/ult_hot_kernels.cu"
@@ -158,7 +181,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/core/ult_types.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/quant/w4a16_lop3.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/quant/ggml_vecdotq.cuh"
-    COMMENT "Compiling raw sm_86 ELF machine-code CUBIN (ult_hot_sm86.cubin)"
+    COMMENT "Compiling raw sm_${ULT_PRIMARY_ARCH} ELF machine-code CUBIN (ult_hot_sm${ULT_PRIMARY_ARCH}.cubin)"
     VERBATIM
 )
 
@@ -170,7 +193,7 @@ add_custom_command(
     DEPENDS
         ult_bin2h
         "${ULT_HOT_CUBIN}"
-    COMMENT "Embedding ult_hot_sm86.cubin into C++20 constexpr header (zero-Python ult_bin2h)"
+    COMMENT "Embedding ult_hot_sm${ULT_PRIMARY_ARCH}.cubin into C++20 constexpr header (zero-Python ult_bin2h)"
     VERBATIM
 )
 
@@ -188,7 +211,12 @@ target_compile_options(ult_bare_bench PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/W4 /O2 /permissive- /Zc:__cplusplus>
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -O2>
 )
-target_link_libraries(ult_bare_bench PRIVATE kernel32)
+target_compile_definitions(ult_bare_bench PRIVATE ULT_CUBIN_ARCH="${ULT_PRIMARY_ARCH}")
+if(WIN32)
+    target_link_libraries(ult_bare_bench PRIVATE kernel32)
+elseif(UNIX)
+    target_link_libraries(ult_bare_bench PRIVATE dl)
+endif()
 
 # =============================================================================
 # Round 3 / 6: Static Runtime & CPU Libraries + ult_run.exe
@@ -201,8 +229,10 @@ target_include_directories(ult_cpu PUBLIC
 )
 if(MSVC)
     target_compile_options(ult_cpu PRIVATE /W4 /O2 /arch:AVX2 /permissive- /Zc:__cplusplus)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+    target_compile_options(ult_cpu PRIVATE -Wall -Wextra -O3 -mavx2 -mfma -mf16c)
 else()
-    target_compile_options(ult_cpu PRIVATE -Wall -Wextra -O3 -mavx2 -mfma)
+    target_compile_options(ult_cpu PRIVATE -Wall -Wextra -O3)
 endif()
 
 add_library(ult_runtime STATIC
@@ -250,8 +280,10 @@ add_executable(ult_cpu_bench
 target_link_libraries(ult_cpu_bench PRIVATE ult_cpu)
 if(MSVC)
     target_compile_options(ult_cpu_bench PRIVATE /W4 /O2 /arch:AVX2 /permissive- /Zc:__cplusplus)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+    target_compile_options(ult_cpu_bench PRIVATE -Wall -Wextra -O3 -mavx2 -mfma -mf16c)
 else()
-    target_compile_options(ult_cpu_bench PRIVATE -Wall -Wextra -O3 -mavx2 -mfma)
+    target_compile_options(ult_cpu_bench PRIVATE -Wall -Wextra -O3)
 endif()
 add_test(NAME ult_cpu_avx2_parity COMMAND ult_cpu_bench --verify-only)
 

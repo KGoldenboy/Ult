@@ -7,7 +7,7 @@
      - Explicitly labeled Synthetic-KV Attention Bandwidth Microbenchmark at 512 / 32K / 128K (5-run MEDIAN tok/s)
   3. Verifies Red-Team CRITICAL #5 fix (`cargo test --release test_sliding_ring_headroom_past_256`
      + `cargo build --release` with 0 errors, 0 warnings) inside `gpu_lock("fix-lfm3")`.
-  4. Saves ALL verified results to `E:\\polynomial-for-AI\\inference\\lfm3_honest_audit_r2_results.json`.
+  4. Saves ALL verified results to `lfm3_honest_audit_r2_results.json`.
 """
 
 from __future__ import annotations
@@ -27,13 +27,13 @@ os.environ.setdefault("HF_HUB_CACHE", r"E:\hf_cache\hub")
 os.environ.setdefault("TMP", r"E:\tmp")
 os.environ.setdefault("TEMP", r"E:\tmp")
 
-INF_DIR = Path(r"E:\polynomial-for-AI\inference")
-RUST_DIR = Path(r"E:\polynomial-for-AI\rust_polyinfer")
+INF_DIR = Path(__file__).resolve().parent
+RUST_DIR = Path(__file__).resolve().parent.parent / "rust_polyinfer"
 OUT_JSON = INF_DIR / "lfm3_honest_audit_r2_results.json"
 
 if str(INF_DIR) not in sys.path:
     sys.path.insert(0, str(INF_DIR))
-sys.path.insert(0, r"E:\polynomial-for-AI\qwen4_moe")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "qwen4_moe"))
 
 from gpu_lock import gpu_lock
 

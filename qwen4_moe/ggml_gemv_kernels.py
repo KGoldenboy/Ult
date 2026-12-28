@@ -23,13 +23,14 @@ from typing import Dict, Optional, Tuple, Union
 import numpy as np
 import torch
 
-_INFERENCE_DIR = r"E:\polynomial-for-AI\inference"
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+_INFERENCE_DIR = os.path.abspath(os.path.join(_THIS_DIR, "..", "inference"))
 if _INFERENCE_DIR not in sys.path:
     sys.path.insert(0, _INFERENCE_DIR)
 
 from cuda_runtime import CudaModule, compile_and_load
 
-PTX_CACHE_DIR_QWEN4 = r"E:\polynomial-for-AI\qwen4_moe\.ptx_cache"
+PTX_CACHE_DIR_QWEN4 = os.environ.get("ULT_PTX_CACHE_DIR") or os.path.join(_THIS_DIR, ".ptx_cache")
 
 # GGML quantization type IDs (matching gguf.GGMLQuantizationType)
 GGML_TYPE_F32 = 0
@@ -1666,6 +1667,14 @@ __device__ __forceinline__ unsigned short f32_to_f16(float f) {
     return out;
 }
 
+__device__ __forceinline__ void qwen4_syncwarp() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __syncwarp();
+#else
+    __threadfence_block();
+#endif
+}
+
 __device__ __forceinline__ unsigned short ld_u16_b2(const unsigned char* p) {
     return __ldg((const unsigned short*)p);
 }
@@ -1717,7 +1726,7 @@ __device__ __forceinline__ void stream_chunk_to_smem(
             d2[i] = __ldg(s2 + i);
         }
     }
-    __syncwarp();
+    qwen4_syncwarp();
 }
 
 __device__ __forceinline__ void st_out_dp4a(void* out_ptr, long long idx, float val, int out_is_bf16) {
@@ -1944,7 +1953,7 @@ __device__ __forceinline__ void dp4a_iq2_s_impl(
                 }
             }
         }
-        __syncwarp();
+        qwen4_syncwarp();
     }
     warp_store_acc<BT>(acc, out_ptr, lane, slot, row, M, top_k, T, out_is_bf16);
 }
@@ -2029,7 +2038,7 @@ __device__ __forceinline__ void dp4a_iq3_xxs_impl(
                 }
             }
         }
-        __syncwarp();
+        qwen4_syncwarp();
     }
     warp_store_acc<BT>(acc, out_ptr, lane, slot, row, M, top_k, T, out_is_bf16);
 }
@@ -2119,7 +2128,7 @@ __device__ __forceinline__ void dp4a_iq3_s_impl(
                 }
             }
         }
-        __syncwarp();
+        qwen4_syncwarp();
     }
     warp_store_acc<BT>(acc, out_ptr, lane, slot, row, M, top_k, T, out_is_bf16);
 }

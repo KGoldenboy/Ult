@@ -10,12 +10,14 @@ Verifies:
 """
 from __future__ import annotations
 
+
+import os
 import math
 import sys
 import torch
 import torch.nn.functional as F
 
-sys.path.insert(0, r"E:\polynomial-for-AI\qwen4_moe")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gpu_lock import gpu_lock
 from qwen4_ops_kernels import qsa_mqa_indexer_select_dpos
 from qsa_fast_int4_kernels import (

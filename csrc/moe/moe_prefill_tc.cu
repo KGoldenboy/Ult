@@ -15,7 +15,7 @@ __device__ __forceinline__ void safe_mma_m16n8k32_s8(
     const uint32_t (&b)[2],
     const int32_t (&c)[4]
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_AMPERE_MMA
     ult::ptx::mma_m16n8k32_s8(d, a, b, c);
 #else
     (void)a; (void)b;
@@ -64,8 +64,9 @@ __global__ void quantize_bf16_to_q8_1_kernel(
     BlockQ8_1* dst = out_q8_1 + static_cast<int64_t>(row) * static_cast<int64_t>(nb_k) + kb;
     dst->qs[lane] = static_cast<int8_t>(q);
     if (lane == 0) {
-        dst->d_f16 = ult::f32_to_f16(d_sc);
-        dst->s_f16 = ult::f32_to_f16(d_sc * static_cast<float>(q_sum));
+        const uint32_t ds = static_cast<uint32_t>(ult::f32_to_f16(d_sc)) |
+                            (static_cast<uint32_t>(ult::f32_to_f16(d_sc * static_cast<float>(q_sum))) << 16);
+        *reinterpret_cast<uint32_t*>(&dst->d_f16) = ds;
     }
 }
 
@@ -93,7 +94,7 @@ __device__ __forceinline__ void stage_a_q8_1_k128(
                 const uint8_t* src = reinterpret_cast<const uint8_t*>(
                     activations + static_cast<int64_t>(g_m) * static_cast<int64_t>(nb_k32) +
                     static_cast<int64_t>(ksb) * 4) + ch * 16;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_CP_ASYNC
                 ult::ptx::cp_async_cg_16_l2_256(dst, src);
 #else
                 *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
@@ -149,7 +150,7 @@ __device__ __forceinline__ void stage_b_q4_1_k128(
                 const uint8_t* src = reinterpret_cast<const uint8_t*>(
                     weights + static_cast<int64_t>(g_n) * static_cast<int64_t>(nb_k32) +
                     static_cast<int64_t>(ksb) * 4) + ch * 16;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_CP_ASYNC
                 ult::ptx::cp_async_cg_16_l2_256(dst, src);
 #else
                 *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
@@ -200,6 +201,7 @@ void moe_prefill_tc_q4_1_kernel(
     int                           N,
     int                           K
 ) {
+#if ULT_HAS_AMPERE_MMA
     constexpr int BM = 64;
     constexpr int BN = 128;
 
@@ -242,9 +244,8 @@ void moe_prefill_tc_q4_1_kernel(
         const bool async0 = ptrs_aligned && (4 <= nb_k32);
         stage_a_q8_1_k128(sm_a[0], activations, bm_base, M, nb_k32, 0, tid, async0);
         stage_b_q4_1_k128(sm_b[0], weights, bn_base, N, nb_k32, 0, tid, async0);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
         if (async0) ult::ptx::cp_async_commit();
-#endif
     }
 
     const int32_t c_zero[4] = {0, 0, 0, 0};
@@ -258,21 +259,19 @@ void moe_prefill_tc_q4_1_kernel(
             const bool async_n = ptrs_aligned && (((ksb + 2) * 4) <= nb_k32);
             stage_a_q8_1_k128(sm_a[nxt], activations, bm_base, M, nb_k32, ksb + 1, tid, async_n);
             stage_b_q4_1_k128(sm_b[nxt], weights, bn_base, N, nb_k32, ksb + 1, tid, async_n);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
             if (async_n) {
                 ult::ptx::cp_async_commit();
                 issued_next_async = true;
             }
-#endif
         }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
         if (issued_next_async) {
             ult::ptx::cp_async_wait_group<1>();
         } else {
             ult::ptx::cp_async_wait_all();
         }
-#endif
         __syncthreads();
 
         /* 4 sub-blocks x 8 N-tiles = 32 hardware m16n8k32 MMAs per stage! */
@@ -351,6 +350,10 @@ void moe_prefill_tc_q4_1_kernel(
             }
         }
     }
+
+#else
+    (void)activations; (void)weights; (void)out_bf16; (void)M; (void)N; (void)K;
+#endif
 }
 
 /* =========================================================================
@@ -407,6 +410,7 @@ void moe_prefill_tc_w2_g128_kernel(
     int                              N,
     int                              K
 ) {
+#if ULT_HAS_AMPERE_MMA
     constexpr int BM = 64;
     constexpr int BN = 128;
 
@@ -445,7 +449,7 @@ void moe_prefill_tc_w2_g128_kernel(
     if (nb_k128 > 0) {
         stage_a_q8_1_k128(sm_a[0], activations, bm_base, M, nb_k32, 0, tid, a_can_async);
         stage_b_w2_g128(sm_b[0], weights, bn_base, N, nb_k128, 0, tid);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_CP_ASYNC
         if (a_can_async) ult::ptx::cp_async_commit();
 #endif
     }
@@ -460,7 +464,7 @@ void moe_prefill_tc_w2_g128_kernel(
         if (ksb + 1 < nb_k128) {
             stage_a_q8_1_k128(sm_a[nxt], activations, bm_base, M, nb_k32, ksb + 1, tid, a_can_async);
             stage_b_w2_g128(sm_b[nxt], weights, bn_base, N, nb_k128, ksb + 1, tid);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_CP_ASYNC
             if (a_can_async) {
                 ult::ptx::cp_async_commit();
                 issued_next_async = true;
@@ -468,7 +472,7 @@ void moe_prefill_tc_w2_g128_kernel(
 #endif
         }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_CP_ASYNC
         if (issued_next_async) {
             ult::ptx::cp_async_wait_group<1>();
         } else {
@@ -556,6 +560,238 @@ void moe_prefill_tc_w2_g128_kernel(
             }
         }
     }
+
+#else
+    (void)activations; (void)weights; (void)out_bf16; (void)M; (void)N; (void)K;
+#endif
+}
+
+
+/* =========================================================================
+ * sm_61 DP4A / FP32-SIMT Batched Prefill Fallbacks (no Tensor Cores)
+ *   - BM = 16, BN = 32, 256 threads (2 outputs/thread), <= 4 KiB SMEM
+ * ========================================================================= */
+__device__ __forceinline__ int32_t moe_dp4a_s32(int32_t a, int32_t b, int32_t c) {
+#if ULT_HAS_DP4A
+    return ult::ptx::dp4a_s32(a, b, c);
+#else
+    int32_t sum = c;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int32_t av = static_cast<int8_t>((a >> (i * 8)) & 0xFF);
+        const int32_t bv = static_cast<int8_t>((b >> (i * 8)) & 0xFF);
+        sum += av * bv;
+    }
+    return sum;
+#endif
+}
+
+__global__ __launch_bounds__(256, 2)
+void moe_prefill_dp4a_q4_1_kernel(
+    const BlockQ8_1* __restrict__ activations,
+    const BlockQ4_1* __restrict__ weights,
+    uint16_t*        __restrict__ out_bf16,
+    int                           M,
+    int                           N,
+    int                           K
+) {
+    constexpr int BM = 16;
+    constexpr int BN = 32;
+    const int bm_base = static_cast<int>(blockIdx.y) * BM;
+    const int bn_base = static_cast<int>(blockIdx.x) * BN;
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int nb_k32  = K >> 5;
+
+    __shared__ alignas(4) BlockQ8_1 sm_a[BM];
+    __shared__ alignas(4) BlockQ4_1 sm_b[BN];
+
+    const int m_local  = tid & 15;
+    const int n_local0 = (tid >> 4) * 2;
+    const int n_local1 = n_local0 + 1;
+    const int g_m      = bm_base + m_local;
+    const int g_n0     = bn_base + n_local0;
+    const int g_n1     = bn_base + n_local1;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (int kb = 0; kb < nb_k32; ++kb) {
+        if (tid < BM * 9) {
+            const int r = tid / 9;
+            const int w = tid - r * 9;
+            uint32_t* dst = reinterpret_cast<uint32_t*>(&sm_a[r]);
+            if (bm_base + r < M) {
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(
+                    activations + static_cast<int64_t>(bm_base + r) * nb_k32 + kb);
+                dst[w] = __ldg(src + w);
+            } else {
+                dst[w] = 0u;
+            }
+        }
+        if (tid < BN * 5) {
+            const int r = tid / 5;
+            const int w = tid - r * 5;
+            uint32_t* dst = reinterpret_cast<uint32_t*>(&sm_b[r]);
+            if (bn_base + r < N) {
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(
+                    weights + static_cast<int64_t>(bn_base + r) * nb_k32 + kb);
+                dst[w] = __ldg(src + w);
+            } else {
+                dst[w] = 0u;
+            }
+        }
+        __syncthreads();
+
+        if (g_m < M) {
+            const BlockQ8_1& a = sm_a[m_local];
+            const float da = ult::f16_to_f32(a.d_f16);
+            const float sa = ult::f16_to_f32(a.s_f16);
+            const int32_t* xw = reinterpret_cast<const int32_t*>(a.qs);
+
+            if (g_n0 < N) {
+                const BlockQ4_1& b = sm_b[n_local0];
+                const uint32_t* qw = reinterpret_cast<const uint32_t*>(b.qs);
+                int32_t dot = 0;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t raw = qw[j];
+                    dot = moe_dp4a_s32(static_cast<int32_t>(raw & 0x0F0F0F0Fu), xw[j], dot);
+                    dot = moe_dp4a_s32(static_cast<int32_t>((raw >> 4) & 0x0F0F0F0Fu), xw[j + 4], dot);
+                }
+                const float dw = ult::f16_to_f32(b.d);
+                const float mw = ult::f16_to_f32(b.m);
+                acc0 = fmaf(da * dw, static_cast<float>(dot), fmaf(mw, sa, acc0));
+            }
+            if (g_n1 < N) {
+                const BlockQ4_1& b = sm_b[n_local1];
+                const uint32_t* qw = reinterpret_cast<const uint32_t*>(b.qs);
+                int32_t dot = 0;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t raw = qw[j];
+                    dot = moe_dp4a_s32(static_cast<int32_t>(raw & 0x0F0F0F0Fu), xw[j], dot);
+                    dot = moe_dp4a_s32(static_cast<int32_t>((raw >> 4) & 0x0F0F0F0Fu), xw[j + 4], dot);
+                }
+                const float dw = ult::f16_to_f32(b.d);
+                const float mw = ult::f16_to_f32(b.m);
+                acc1 = fmaf(da * dw, static_cast<float>(dot), fmaf(mw, sa, acc1));
+            }
+        }
+        __syncthreads();
+    }
+
+    if (g_m < M) {
+        if (g_n0 < N) out_bf16[static_cast<int64_t>(g_m) * N + g_n0] = ult::f32_to_bf16(acc0);
+        if (g_n1 < N) out_bf16[static_cast<int64_t>(g_m) * N + g_n1] = ult::f32_to_bf16(acc1);
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void moe_prefill_dp4a_w2_g128_kernel(
+    const BlockQ8_1*    __restrict__ activations,
+    const BlockW2_G128* __restrict__ weights,
+    uint16_t*           __restrict__ out_bf16,
+    int                              M,
+    int                              N,
+    int                              K
+) {
+    constexpr int BM = 16;
+    constexpr int BN = 32;
+    const int bm_base = static_cast<int>(blockIdx.y) * BM;
+    const int bn_base = static_cast<int>(blockIdx.x) * BN;
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int nb_k32  = K >> 5;
+    const int nb_k128 = K >> 7;
+
+    __shared__ alignas(4) BlockQ8_1    sm_a[BM][4];
+    __shared__ alignas(4) BlockW2_G128 sm_b[BN];
+
+    const int m_local  = tid & 15;
+    const int n_local0 = (tid >> 4) * 2;
+    const int n_local1 = n_local0 + 1;
+    const int g_m      = bm_base + m_local;
+    const int g_n0     = bn_base + n_local0;
+    const int g_n1     = bn_base + n_local1;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (int ksb = 0; ksb < nb_k128; ++ksb) {
+        for (int c = tid; c < BM * 36; c += 256) {
+            const int r   = c / 36;
+            const int rem = c - r * 36;
+            const int sb  = rem / 9;
+            const int w   = rem - sb * 9;
+            uint32_t* dst = reinterpret_cast<uint32_t*>(&sm_a[r][sb]);
+            if (bm_base + r < M) {
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(
+                    activations + static_cast<int64_t>(bm_base + r) * nb_k32 + ksb * 4 + sb);
+                dst[w] = __ldg(src + w);
+            } else {
+                dst[w] = 0u;
+            }
+        }
+        for (int c = tid; c < BN * 9; c += 256) {
+            const int r = c / 9;
+            const int w = c - r * 9;
+            uint32_t* dst = reinterpret_cast<uint32_t*>(&sm_b[r]);
+            if (bn_base + r < N) {
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(
+                    weights + static_cast<int64_t>(bn_base + r) * nb_k128 + ksb);
+                dst[w] = __ldg(src + w);
+            } else {
+                dst[w] = 0u;
+            }
+        }
+        __syncthreads();
+
+        if (g_m < M) {
+            #pragma unroll
+            for (int sb = 0; sb < 4; ++sb) {
+                const BlockQ8_1& a = sm_a[m_local][sb];
+                const float da = ult::f16_to_f32(a.d_f16);
+                const float sa = ult::f16_to_f32(a.s_f16);
+                const int32_t* xw = reinterpret_cast<const int32_t*>(a.qs);
+                const int word_off = (sb >= 2) ? 4 : 0;
+                const int shift    = (sb & 1) * 4;
+
+                if (g_n0 < N) {
+                    const BlockW2_G128& b = sm_b[n_local0];
+                    const uint32_t* qw = reinterpret_cast<const uint32_t*>(b.qs);
+                    int32_t dot = 0;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t raw = qw[word_off + j];
+                        dot = moe_dp4a_s32(static_cast<int32_t>((raw >> shift) & 0x03030303u), xw[j], dot);
+                        dot = moe_dp4a_s32(static_cast<int32_t>((raw >> (shift + 2)) & 0x03030303u), xw[j + 4], dot);
+                    }
+                    const float dw = ult::f16_to_f32(b.d_f16);
+                    const float mw = ult::f16_to_f32(b.m_f16);
+                    acc0 = fmaf(da * dw, static_cast<float>(dot), fmaf(mw, sa, acc0));
+                }
+                if (g_n1 < N) {
+                    const BlockW2_G128& b = sm_b[n_local1];
+                    const uint32_t* qw = reinterpret_cast<const uint32_t*>(b.qs);
+                    int32_t dot = 0;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t raw = qw[word_off + j];
+                        dot = moe_dp4a_s32(static_cast<int32_t>((raw >> shift) & 0x03030303u), xw[j], dot);
+                        dot = moe_dp4a_s32(static_cast<int32_t>((raw >> (shift + 2)) & 0x03030303u), xw[j + 4], dot);
+                    }
+                    const float dw = ult::f16_to_f32(b.d_f16);
+                    const float mw = ult::f16_to_f32(b.m_f16);
+                    acc1 = fmaf(da * dw, static_cast<float>(dot), fmaf(mw, sa, acc1));
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (g_m < M) {
+        if (g_n0 < N) out_bf16[static_cast<int64_t>(g_m) * N + g_n0] = ult::f32_to_bf16(acc0);
+        if (g_n1 < N) out_bf16[static_cast<int64_t>(g_m) * N + g_n1] = ult::f32_to_bf16(acc1);
+    }
 }
 
 } /* namespace moe */
@@ -599,13 +835,24 @@ ULT_API ult_status_t ult_moe_prefill_tc_q4_1(
         return ULT_ERR_INVALID_ARG;
     }
 
+    int device_id = 0;
+    if (cudaGetDevice(&device_id) != cudaSuccess) {
+        return ULT_ERR_CUDA;
+    }
+    const ult::DeviceCaps& caps = ult::query_device_caps(device_id);
     const cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
-    const dim3 grid(static_cast<unsigned int>((N + 127) / 128),
-                    static_cast<unsigned int>((M + 63) / 64), 1u);
-    const dim3 block(256u, 1u, 1u);
-
-    ult::moe::moe_prefill_tc_q4_1_kernel<<<grid, block, 0, cu_stream>>>(
-        activations, weights, out_bf16, M, N, K);
+    if (caps.has_ampere_tc()) {
+        const dim3 grid(static_cast<unsigned int>((N + 127) / 128),
+                        static_cast<unsigned int>((M + 63) / 64), 1u);
+        const dim3 block(256u, 1u, 1u);
+        ult::moe::moe_prefill_tc_q4_1_kernel<<<grid, block, 0, cu_stream>>>(
+            activations, weights, out_bf16, M, N, K);
+    } else {
+        const dim3 grid(static_cast<unsigned int>((N + 31) / 32),
+                        static_cast<unsigned int>((M + 15) / 16), 1u);
+        ult::moe::moe_prefill_dp4a_q4_1_kernel<<<grid, 256u, 0, cu_stream>>>(
+            activations, weights, out_bf16, M, N, K);
+    }
 
     return (cudaGetLastError() == cudaSuccess) ? ULT_OK : ULT_ERR_CUDA;
 }
@@ -623,13 +870,24 @@ ULT_API ult_status_t ult_moe_prefill_tc_w2_g128(
         return ULT_ERR_INVALID_ARG;
     }
 
+    int device_id = 0;
+    if (cudaGetDevice(&device_id) != cudaSuccess) {
+        return ULT_ERR_CUDA;
+    }
+    const ult::DeviceCaps& caps = ult::query_device_caps(device_id);
     const cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
-    const dim3 grid(static_cast<unsigned int>((N + 127) / 128),
-                    static_cast<unsigned int>((M + 63) / 64), 1u);
-    const dim3 block(256u, 1u, 1u);
-
-    ult::moe::moe_prefill_tc_w2_g128_kernel<<<grid, block, 0, cu_stream>>>(
-        activations, weights, out_bf16, M, N, K);
+    if (caps.has_ampere_tc()) {
+        const dim3 grid(static_cast<unsigned int>((N + 127) / 128),
+                        static_cast<unsigned int>((M + 63) / 64), 1u);
+        const dim3 block(256u, 1u, 1u);
+        ult::moe::moe_prefill_tc_w2_g128_kernel<<<grid, block, 0, cu_stream>>>(
+            activations, weights, out_bf16, M, N, K);
+    } else {
+        const dim3 grid(static_cast<unsigned int>((N + 31) / 32),
+                        static_cast<unsigned int>((M + 15) / 16), 1u);
+        ult::moe::moe_prefill_dp4a_w2_g128_kernel<<<grid, 256u, 0, cu_stream>>>(
+            activations, weights, out_bf16, M, N, K);
+    }
 
     return (cudaGetLastError() == cudaSuccess) ? ULT_OK : ULT_ERR_CUDA;
 }

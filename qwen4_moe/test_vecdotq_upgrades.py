@@ -1,11 +1,13 @@
 """Unit test for SOTA lossless vecdotq.cuh upgrades & Q8_1 isfinite() clamping in ggml_gemv_kernels.py."""
 from __future__ import annotations
 
+
+import os
 import sys
 import torch
 import torch.nn.functional as F
 
-sys.path.insert(0, r"E:\polynomial-for-AI\qwen4_moe")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gpu_lock import gpu_lock
 from ggml_gemv_kernels import (
     quantize_x_q8_1,

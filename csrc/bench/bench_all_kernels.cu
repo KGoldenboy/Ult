@@ -174,9 +174,10 @@ int main(int argc, char** argv) {
     std::vector<BenchRecord> recs;
 
     /* -------------------------------------------------------------------------
-     * 1. Empirical RTX 3060 GDDR6 STREAM Roofline (64 MiB uint4 Read & Copy)
+     * 1. Empirical GPU STREAM Roofline (64 MiB uint4 Read & Copy)
      * ------------------------------------------------------------------------- */
     double stream_read_gb_s = 305.0;
+    const int stream_blocks = info.multiprocessor_count * 16;
     {
         constexpr size_t kBytes = 64ull * 1024ull * 1024ull;
         constexpr size_t kVecs  = kBytes / sizeof(uint4);
@@ -190,14 +191,14 @@ int main(int argc, char** argv) {
         BENCH_CUDA_CHECK(cudaMemset(d_b, 0x00, kBytes));
 
         const double us_read = measure_median_us([&]() {
-            stream_read_u4_kernel<<<28 * 16, 256>>>(d_a, d_sink, kVecs);
+            stream_read_u4_kernel<<<stream_blocks, 256>>>(d_a, d_sink, kVecs);
         }, 30, 100);
         stream_read_gb_s = static_cast<double>(kBytes) / (us_read * 1.0e-6) / 1.0e9;
         print_and_record(recs, "ROOFLINE_STREAM_READ_64MB", "roofline", "64 MiB uint4",
                          us_read, static_cast<double>(kBytes), 0.0, stream_read_gb_s);
 
         const double us_copy = measure_median_us([&]() {
-            stream_copy_u4_kernel<<<28 * 16, 256>>>(d_a, d_b, kVecs);
+            stream_copy_u4_kernel<<<stream_blocks, 256>>>(d_a, d_b, kVecs);
         }, 30, 100);
         print_and_record(recs, "ROOFLINE_STREAM_COPY_64MB", "roofline", "64 MiB R+W",
                          us_copy, static_cast<double>(kBytes) * 2.0, 0.0, stream_read_gb_s);

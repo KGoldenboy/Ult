@@ -16,27 +16,21 @@ namespace ult::runtime::ops {
 namespace {
 
 constexpr int kGemvThreads    = 128; /* 4 warps/CTA */
-constexpr int kMaxAttnSplits  = 28; /* Exact multiple of 28 SMs on RTX 3060 */
+constexpr int kMaxAttnSplits  = 28; /* Max split slots (buffer stride); launch count scales with caps.num_sms */
 
-/* Dynamic SM count query (cached per device, fallback 28 on RTX 3060). */
+/* Dynamic SM count query via Wave 1 cached DeviceCaps (fallback 28 if unavailable). */
 inline int ops_gpu_sm_count() {
-    thread_local int cached_dev = -1;
-    thread_local int cached_sms = 28;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return 28;
-    }
-    if (dev != cached_dev) {
-        int sms = 0;
-        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
-            (void)cudaGetLastError();
-            return 28;
-        }
-        cached_sms = sms;
-        cached_dev = dev;
-    }
-    return cached_sms;
+    const int sms = ult::query_device_caps().num_sms;
+    return (sms > 0) ? sms : 28;
+}
+
+/* Split count chosen to saturate caps.num_sms (14 for n_kv=8, 28 for n_kv=4 on RTX 3060; 10/20 on GTX 1080). */
+inline int attn_launch_splits(int n_kv) {
+    const int sms = ops_gpu_sm_count();
+    const int cap = (n_kv == 8) ? (kMaxAttnSplits / 2) : kMaxAttnSplits;
+    const int target = (n_kv == 8) ? (sms / 2) : sms;
+    const int clamped = (target < 1) ? 1 : target;
+    return (clamped < cap) ? clamped : cap;
 }
 
 /* Zero-conflict bijective SmemQ8Int4Swiz64[2] helpers (5,120 B, 1x bank-free LDS.128 / LDS.64!).
@@ -375,14 +369,9 @@ void fused_norm_res_rmsnorm_q8_1_kernel(
                     }
                     const float f0 = rb0 * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i2 * 2));
                     const float f1 = rb1 * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i2 * 2 + 1));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     const uint32_t bv01 = ult::ptx::cvt_rn_bf16x2_f32(f0, f1);
                     bv0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bv01 & 0xFFFFu)));
                     bv1 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bv01 >> 16)));
-#else
-                    bv0 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(f0)));
-                    bv1 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(f1)));
-#endif
                 } else {
                     const uint32_t bp = b2[i2];
                     bv0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp & 0xFFFFu)));
@@ -390,16 +379,10 @@ void fused_norm_res_rmsnorm_q8_1_kernel(
                 }
                 v0 = ult::finite_or_zero(v0 + bv0);
                 v1 = ult::finite_or_zero(v1 + bv1);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 const uint32_t vb01 = ult::ptx::cvt_rn_bf16x2_f32(v0, v1);
                 const uint16_t vb0 = static_cast<uint16_t>(vb01 & 0xFFFFu);
                 const uint16_t vb1 = static_cast<uint16_t>(vb01 >> 16);
                 o2[i2] = vb01;
-#else
-                const uint16_t vb0 = ult::f32_to_bf16(v0);
-                const uint16_t vb1 = ult::f32_to_bf16(v1);
-                o2[i2] = static_cast<uint32_t>(vb0) | (static_cast<uint32_t>(vb1) << 16);
-#endif
                 v0 = ult::finite_or_zero(ult::bf16_to_f32(vb0));
                 v1 = ult::finite_or_zero(ult::bf16_to_f32(vb1));
             }
@@ -452,7 +435,7 @@ void fused_norm_res_rmsnorm_q8_1_kernel(
     }
 }
 
-/* 3. Wave 11: 32-Thread (1 warp = 1 Q8_1 block = 32/64 CTAs saturating all 28 SMs!)
+/* 3. Wave 11: 32-Thread (1 warp = 1 Q8_1 block = 32/64 CTAs saturating all SMs!)
  * Coalesced [L-1, H] Ring-Buffer ShortConv + Fused BlockQ8_1 Quantization. */
 __global__ __launch_bounds__(32, 16)
 void shortconv_gated_q8_1_ring_kernel(
@@ -806,12 +789,7 @@ void qk_norm_rope_lut_kv_write_vec_kernel(
 
     const float2* cs_row = rope_lut + static_cast<size_t>(pos) * static_cast<size_t>(kHalf);
     auto pack_bf16x2 = [](float lo, float hi) -> uint32_t {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         return ult::ptx::cvt_rn_bf16x2_f32(lo, hi);
-#else
-        return static_cast<uint32_t>(ult::f32_to_bf16(lo)) |
-               (static_cast<uint32_t>(ult::f32_to_bf16(hi)) << 16);
-#endif
     };
     auto pack_f16x2 = [](float lo, float hi) -> uint32_t {
         const __half2 h2 = __floats2half2_rn(lo, hi);
@@ -922,13 +900,8 @@ void qk_norm_rope_lut_kv_write_vec_kernel(
             const float x0 = q0 * inv * __ldg(q_norm_w + tid);
             const float x1 = q1 * inv * __ldg(q_norm_w + tid + 32);
             const float2 cs = __ldg(cs_row + tid);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             qh[tid]      = ult::ptx::cvt_rn_bf16_f32(fmaf(x0, cs.x, -x1 * cs.y));
             qh[tid + 32] = ult::ptx::cvt_rn_bf16_f32(fmaf(x0, cs.y,  x1 * cs.x));
-#else
-            qh[tid]      = ult::f32_to_bf16(fmaf(x0, cs.x, -x1 * cs.y));
-            qh[tid + 32] = ult::f32_to_bf16(fmaf(x0, cs.y,  x1 * cs.x));
-#endif
         } else {
             const int kv = h - n_q;
             const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
@@ -980,30 +953,31 @@ void qk_norm_rope_lut_kv_write_vec_kernel(
 /* 5. GQA-Shared Head-Major Split-KV FP16 Decode Attention (Wave 2A):
  *    - Head-major KV cache [n_kv, max_ctx, head_dim]: 100% contiguous tokens per KV head.
  *    - One CTA per (kvh, sid) shares K/V reads across ALL G = n_q/n_kv Q-heads (4x HBM cut on LFM3, 2x on LFM2!).
- *    - Dynamic active_splits chosen to hit exact multiples of 28 SMs (0% wave tail).
+ *    - Dynamic active_splits scaled to caps.num_sms (0% wave tail on 28-SM and 20-SM GPUs).
  *    - Fast path A (hd=128, G=4): 32-lane x uint2 (LDG.E.64, 256B coalesced, K+V issued together).
  *    - Fast path B (hd=64,  G=2): 16-lane sub-warp x uint2 (2 tokens/warp = 8 tokens/CTA, uniform warp sync).
  *    - Stage 2 reads d_pos/swa_window/n_kv and scans ONLY active splits (zero dead-split reads, zero sc[] spill). */
-__device__ __forceinline__ int choose_active_splits(int span, int n_kv) {
+__device__ __forceinline__ int choose_active_splits(int span, int n_kv, int max_splits) {
+    const int mid = (max_splits > 1) ? (max_splits >> 1) : 1;
+    int chosen;
     if (n_kv == 4) {
-        if (span <= 64)  return 1;
-        if (span <= 128) return 2;
-        if (span <= 192) return 4;
-        if (span <= 384) return 14; /* 56 CTAs = 2 CTAs/SM (SWA=256 lands here!) */
-        return 28;                  /* 112 CTAs = 4 CTAs/SM */
-    }
-    if (n_kv == 8) {
-        if (span <= 64)  return 1;
-        if (span <= 128) return 2;
-        if (span <= 256) return 4;
-        if (span <= 512) return 7;  /* 56 CTAs = 2 CTAs/SM */
-        return 14;                  /* 112 CTAs = 4 CTAs/SM */
-    }
-    if (span <= 64)  return 1;
-    if (span <= 192) return 2;
-    if (span <= 384) return 4;
-    if (span <= 768) return 8;
-    return kMaxAttnSplits;
+        if (span <= 64)  chosen = 1;
+        else if (span <= 128) chosen = 2;
+        else if (span <= 192) chosen = 4;
+        else if (span <= 384) chosen = mid;      /* 2 CTAs/SM (SWA=256 lands here) */
+        else chosen = max_splits;                /* 4 CTAs/SM */
+    } else if (n_kv == 8) {
+        if (span <= 64)  chosen = 1;
+        else if (span <= 128) chosen = 2;
+        else if (span <= 256) chosen = 4;
+        else if (span <= 512) chosen = mid;      /* 2 CTAs/SM */
+        else chosen = max_splits;                /* 4 CTAs/SM */
+    } else if (span <= 64)  chosen = 1;
+    else if (span <= 192) chosen = 2;
+    else if (span <= 384) chosen = 4;
+    else if (span <= 768) chosen = (max_splits < 8) ? max_splits : 8;
+    else chosen = max_splits;
+    return (chosen < max_splits) ? chosen : max_splits;
 }
 
 __device__ __forceinline__ float subwarp16_reduce_sum(float v) {
@@ -1044,7 +1018,8 @@ void gqa_splitk_f16_stage1_fast_kernel(
     int                          swa_window,
     float                        scale,
     int                          kv_cap,
-    int                          kv_ring_mask
+    int                          kv_ring_mask,
+    int                          max_splits
 ) {
     const uint16_t* k_cache_f16 = static_cast<const uint16_t*>(k_cache_v);
     const uint16_t* v_cache_f16 = static_cast<const uint16_t*>(v_cache_v);
@@ -1083,7 +1058,7 @@ void gqa_splitk_f16_stage1_fast_kernel(
     const int seq_len = pos + 1;
     const int t_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
     const int span    = seq_len - t_start;
-    const int active  = choose_active_splits(span, n_kv);
+    const int active  = choose_active_splits(span, n_kv, max_splits);
     if (sid >= active) return;
 
     const int chunk = (span + active - 1) / active;
@@ -1174,21 +1149,13 @@ void gqa_splitk_f16_stage1_fast_kernel(
                 const uint2* vp = v_u2 + static_cast<size_t>(lo + wid) * 32u + lid;
 #pragma unroll 2
                 for (int t = lo + wid; t < hi; t += 8, kp += 256u, vp += 256u) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     step_tok_f16(ult::ptx::ldg_u2_cs(kp), ult::ptx::ldg_u2_cs(vp));
-#else
-                    step_tok_f16(__ldg(kp), __ldg(vp));
-#endif
                 }
             } else {
                 for (int t = lo + wid; t < hi; t += 8) {
                     const int slot = kv_ring_slot(t, kv_ring_mask);
                     const size_t u2_off = static_cast<size_t>(slot) * 32u + lid;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     step_tok_f16(ult::ptx::ldg_u2_cs(k_u2 + u2_off), ult::ptx::ldg_u2_cs(v_u2 + u2_off));
-#else
-                    step_tok_f16(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off));
-#endif
                 }
             }
         } else {
@@ -1229,21 +1196,13 @@ void gqa_splitk_f16_stage1_fast_kernel(
                 const uint16_t* vsp = v_sc_head + t;
 #pragma unroll 2
                 for (; t < hi; t += 8, kp += 256, vp += 256, ksp += 8, vsp += 8) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     step_tok_q8(ult::ptx::ldg_u32_cs(kp), ult::ptx::ldg_u32_cs(vp), __ldg(ksp), __ldg(vsp));
-#else
-                    step_tok_q8(__ldg(kp), __ldg(vp), __ldg(ksp), __ldg(vsp));
-#endif
                 }
             } else {
                 for (int t = lo + wid; t < hi; t += 8) {
                     const int slot = kv_ring_slot(t, kv_ring_mask);
                     const size_t u2_off = static_cast<size_t>(slot) * 32u + lid;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     step_tok_q8(ult::ptx::ldg_u32_cs(k_u1 + u2_off), ult::ptx::ldg_u32_cs(v_u1 + u2_off), __ldg(k_sc_head + slot), __ldg(v_sc_head + slot));
-#else
-                    step_tok_q8(__ldg(k_u1 + u2_off), __ldg(v_u1 + u2_off), __ldg(k_sc_head + slot), __ldg(v_sc_head + slot));
-#endif
                 }
             }
         }
@@ -1286,11 +1245,7 @@ void gqa_splitk_f16_stage1_fast_kernel(
                 float gate = 1.0f;
                 if (attn_gate_bf16 != nullptr) {
                     const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + qh));
-    #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 gate = ult::ptx::sigmoid_approx_f32(gv);
-#else
-                gate = 1.0f / (1.0f + __expf(-gv));
-#endif
                 }
                 ult::quant::warp_quantize_q8_1(v * (inv_l * gate), lid, out_q8 + qh * kOutWarps + ep_w);
             } else {
@@ -1375,11 +1330,7 @@ void gqa_splitk_f16_stage1_fast_kernel(
                 const uint2* vp = v_u2 + static_cast<size_t>(t_base + sub) * 16u + sl;
 #pragma unroll 2
                 for (; t_base + 1 < hi; t_base += 16, kp += 256u, vp += 256u) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     step_tok_f16_hd64(ult::ptx::ldg_u2_cs(kp), ult::ptx::ldg_u2_cs(vp));
-#else
-                    step_tok_f16_hd64(__ldg(kp), __ldg(vp));
-#endif
                 }
             } else {
 #pragma unroll 2
@@ -1387,11 +1338,7 @@ void gqa_splitk_f16_stage1_fast_kernel(
                     const int t = t_base + sub;
                     const int slot = kv_ring_slot(t, kv_ring_mask);
                     const size_t u2_off = static_cast<size_t>(slot) * 16u + sl;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     step_tok_f16_hd64(ult::ptx::ldg_u2_cs(k_u2 + u2_off), ult::ptx::ldg_u2_cs(v_u2 + u2_off));
-#else
-                    step_tok_f16_hd64(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off));
-#endif
                 }
             }
             if (t_base < hi) {
@@ -1487,11 +1434,7 @@ void gqa_splitk_f16_stage1_fast_kernel(
                 const uint16_t* vsp = v_sc_head + t0;
 #pragma unroll 2
                 for (; t_base + 1 < hi; t_base += 16, kp += 256, vp += 256, ksp += 16, vsp += 16) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     step_tok_q8(ult::ptx::ldg_u32_cs(kp), ult::ptx::ldg_u32_cs(vp), __ldg(ksp), __ldg(vsp));
-#else
-                    step_tok_q8(__ldg(kp), __ldg(vp), __ldg(ksp), __ldg(vsp));
-#endif
                 }
             } else {
 #pragma unroll 2
@@ -1581,11 +1524,7 @@ void gqa_splitk_f16_stage1_fast_kernel(
                 float gate = 1.0f;
                 if (attn_gate_bf16 != nullptr) {
                     const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + qh));
-    #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 gate = ult::ptx::sigmoid_approx_f32(gv);
-#else
-                gate = 1.0f / (1.0f + __expf(-gv));
-#endif
                 }
                 ult::quant::warp_quantize_q8_1(v * (inv_l * gate), lid, out_q8 + qh * kOutWarps + ep_w);
             } else {
@@ -1637,7 +1576,8 @@ void gqa_splitk_fused_fast_kernel(
     float                        eps,
     float                        scale,
     int                          kv_cap,
-    int                          kv_ring_mask
+    int                          kv_ring_mask,
+    int                          max_splits
 ) {
     static_assert((HD == 64 && G == 2) || (HD == 128 && G == 4), "Unsupported B=1 fused GQA template");
     constexpr int kParts    = (HD == 64) ? 16 : 8;
@@ -1689,7 +1629,7 @@ void gqa_splitk_fused_fast_kernel(
     const int seq_len = pos + 1;
     const int t_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
     const int span    = seq_len - t_start;
-    const int active  = choose_active_splits(span, n_kv);
+    const int active  = choose_active_splits(span, n_kv, max_splits);
     if (sid >= active) return;
 
     const int chunk = (span + active - 1) / active;
@@ -1721,12 +1661,7 @@ void gqa_splitk_fused_fast_kernel(
         {
             const float2* cs_row = rope_lut + static_cast<size_t>(pos) * static_cast<size_t>(HD >> 1);
             auto pack_bf16x2 = [](float lo_f, float hi_f) -> uint32_t {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 return ult::ptx::cvt_rn_bf16x2_f32(lo_f, hi_f);
-#else
-                return static_cast<uint32_t>(ult::f32_to_bf16(lo_f)) |
-                       (static_cast<uint32_t>(ult::f32_to_bf16(hi_f)) << 16);
-#endif
             };
             auto pack_f16x2 = [](float lo_f, float hi_f) -> uint32_t {
                 const __half2 h2 = __floats2half2_rn(lo_f, hi_f);
@@ -2016,21 +1951,13 @@ void gqa_splitk_fused_fast_kernel(
                     const uint2* vp = v_u2 + static_cast<size_t>(t_cur) * 32u + lid;
 #pragma unroll 2
                     for (; t_cur < hi_old; t_cur += 8, kp += 256, vp += 256) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         step_tok_f16(ult::ptx::ldg_u2_cs(kp), ult::ptx::ldg_u2_cs(vp));
-#else
-                        step_tok_f16(__ldg(kp), __ldg(vp));
-#endif
                     }
                 } else {
                     for (int t = lo + wid; t < hi_old; t += 8) {
                         const int slot = kv_ring_slot(t, kv_ring_mask);
                         const size_t u2_off = static_cast<size_t>(slot) * 32u + lid;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         step_tok_f16(ult::ptx::ldg_u2_cs(k_u2 + u2_off), ult::ptx::ldg_u2_cs(v_u2 + u2_off));
-#else
-                        step_tok_f16(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off));
-#endif
                     }
                 }
                 if (has_cur && ((pos - lo) & 7) == wid) {
@@ -2079,34 +2006,20 @@ void gqa_splitk_fused_fast_kernel(
                     const uint16_t* vsp = v_scale_f16 + tok_i;
 #pragma unroll 2
                     for (; t_cur < t_lim; t_cur += 8, kp += 256, vp += 256, ksp += 8, vsp += 8) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         step_tok_q8(ult::ptx::ldg_u32_cs(kp),
                                     ult::ptx::ldg_u32_cs(vp),
                                     __ldg(ksp),
                                     __ldg(vsp));
-#else
-                        step_tok_q8(__ldg(kp),
-                                    __ldg(vp),
-                                    __ldg(ksp),
-                                    __ldg(vsp));
-#endif
                     }
                 } else {
                     for (int t = s_meta[1] + (static_cast<int>(threadIdx.x) >> 5); t < min(s_meta[2], s_meta[0]); t += 8) {
                         const int slot = kv_ring_slot(t, kv_ring_mask);
                         const size_t tok_i = static_cast<size_t>(blockIdx.x) * static_cast<size_t>((kv_cap > 0) ? kv_cap : max_ctx) + static_cast<size_t>(slot);
                         const size_t u1_i  = tok_i * 32u + (static_cast<int>(threadIdx.x) & 31);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         step_tok_q8(ult::ptx::ldg_u32_cs(reinterpret_cast<const uint32_t*>(k_cache_v) + u1_i),
                                     ult::ptx::ldg_u32_cs(reinterpret_cast<const uint32_t*>(v_cache_v) + u1_i),
                                     __ldg(k_scale_f16 + tok_i),
                                     __ldg(v_scale_f16 + tok_i));
-#else
-                        step_tok_q8(__ldg(reinterpret_cast<const uint32_t*>(k_cache_v) + u1_i),
-                                    __ldg(reinterpret_cast<const uint32_t*>(v_cache_v) + u1_i),
-                                    __ldg(k_scale_f16 + tok_i),
-                                    __ldg(v_scale_f16 + tok_i));
-#endif
                     }
                 }
                 if (s_meta[1] <= s_meta[0] && s_meta[0] < s_meta[2] && ((s_meta[0] - s_meta[1]) & 7) == (static_cast<int>(threadIdx.x) >> 5)) {
@@ -2154,11 +2067,7 @@ void gqa_splitk_fused_fast_kernel(
                     float gate = 1.0f;
                     if (attn_gate_bf16 != nullptr) {
                         const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + qh));
-        #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 gate = ult::ptx::sigmoid_approx_f32(gv);
-#else
-                gate = 1.0f / (1.0f + __expf(-gv));
-#endif
                     }
                     ult::quant::warp_quantize_q8_1(v * (inv_l * gate), lid, s_out_base + (g + ep_slot) * kOutWarps + ep_w);
                 } else {
@@ -2195,13 +2104,8 @@ void gqa_splitk_fused_fast_kernel(
                     const uint2* vp = v_u2 + static_cast<size_t>(t0_p) * 16u + sl;
 #pragma unroll 2
                     for (; t_base + 1 < hi_old; t_base += 16, kp += 256, vp += 256) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         const uint2 ku = ult::ptx::ldg_u2_cs(kp);
                         const uint2 vu = ult::ptx::ldg_u2_cs(vp);
-#else
-                        const uint2 ku = __ldg(kp);
-                        const uint2 vu = __ldg(vp);
-#endif
                         const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
                         const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
                         const float kx0 = __low2float(kh0), ky0 = __high2float(kh0);
@@ -2243,13 +2147,8 @@ void gqa_splitk_fused_fast_kernel(
                         const int t = t_base + sub;
                         const int slot = kv_ring_slot(t, kv_ring_mask);
                         const size_t u2_off = static_cast<size_t>(slot) * 16u + sl;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         const uint2 ku = ult::ptx::ldg_u2_cs(k_u2 + u2_off);
                         const uint2 vu = ult::ptx::ldg_u2_cs(v_u2 + u2_off);
-#else
-                        const uint2 ku = __ldg(k_u2 + u2_off);
-                        const uint2 vu = __ldg(v_u2 + u2_off);
-#endif
                         const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
                         const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
                         const float kx0 = __low2float(kh0), ky0 = __high2float(kh0);
@@ -2388,11 +2287,7 @@ void gqa_splitk_fused_fast_kernel(
                     const uint16_t* vsp = v_sc_head + t0;
 #pragma unroll 2
                     for (; t_base + 1 < hi_old; t_base += 16, kp += 256, vp += 256, ksp += 16, vsp += 16) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         step_tok_q8(ult::ptx::ldg_u32_cs(kp), ult::ptx::ldg_u32_cs(vp), __ldg(ksp), __ldg(vsp));
-#else
-                        step_tok_q8(__ldg(kp), __ldg(vp), __ldg(ksp), __ldg(vsp));
-#endif
                     }
                 } else {
 #pragma unroll 2
@@ -2492,11 +2387,7 @@ void gqa_splitk_fused_fast_kernel(
                     float gate = 1.0f;
                     if (attn_gate_bf16 != nullptr) {
                         const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + qh));
-        #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 gate = ult::ptx::sigmoid_approx_f32(gv);
-#else
-                gate = 1.0f / (1.0f + __expf(-gv));
-#endif
                     }
                     ult::quant::warp_quantize_q8_1(v * (inv_l * gate), lid, s_out_base + ep_slot * kOutWarps + ep_w);
                 } else {
@@ -2523,12 +2414,7 @@ void gqa_splitk_fused_fast_kernel(
         const int s2_qh0 = s2_kvh * G;
         const int s2_act = s_meta[3];
         if (s2_tid == 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             const uint32_t old = ult::ptx::atom_add_acq_rel_gpu_u32(d_attn_done + s2_kvh, 1u);
-#else
-            __threadfence();
-            const uint32_t old = atomicAdd(d_attn_done + s2_kvh, 1u);
-#endif
             const bool last = (old == static_cast<uint32_t>(s2_act - 1));
             s_is_last = last ? 1 : 0;
             if (last) d_attn_done[s2_kvh] = 0u;
@@ -2564,11 +2450,7 @@ void gqa_splitk_fused_fast_kernel(
                     float gate = 1.0f;
                     if (attn_gate_bf16 != nullptr) {
                         const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + qh));
-        #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 gate = ult::ptx::sigmoid_approx_f32(gv);
-#else
-                gate = 1.0f / (1.0f + __expf(-gv));
-#endif
                     }
                     u_smem.s_s2.s_mult[s2_wid] = inv_l * gate;
                 }
@@ -2616,7 +2498,8 @@ void gqa_splitk_f16_shared_stage1_kernel(
     int                          swa_window,
     float                        scale,
     int                          kv_cap,
-    int                          kv_ring_mask
+    int                          kv_ring_mask,
+    int                          max_splits
 ) {
     const uint16_t* k_cache_f16 = static_cast<const uint16_t*>(k_cache_v);
     const uint16_t* v_cache_f16 = static_cast<const uint16_t*>(v_cache_v);
@@ -2652,7 +2535,7 @@ void gqa_splitk_f16_shared_stage1_kernel(
     const int seq_len = pos + 1;
     const int t_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
     const int span    = seq_len - t_start;
-    const int active  = choose_active_splits(span, n_kv);
+    const int active  = choose_active_splits(span, n_kv, max_splits);
     if (sid >= active) return;
 
     const int chunk = (span + active - 1) / active;
@@ -2761,7 +2644,8 @@ void gqa_splitk_f16_stage2_q8_1_kernel(
     int                          n_q,
     int                          n_kv,
     int                          head_dim,
-    int                          swa_window
+    int                          swa_window,
+    int                          max_splits
 ) {
     const int qh  = static_cast<int>(blockIdx.x);
     if (qh >= n_q || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0 || head_dim <= 0 || head_dim > 128 || (head_dim & 31) != 0) return;
@@ -2779,7 +2663,7 @@ void gqa_splitk_f16_stage2_q8_1_kernel(
     const int seq_len = pos + 1;
     const int t_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
     const int span    = seq_len - t_start;
-    const int active  = choose_active_splits(span, n_kv);
+    const int active  = choose_active_splits(span, n_kv, max_splits);
     if constexpr (SkipActive1) {
         if (active == 1) return; /* Direct-to-Q8_1 already written by Stage 1 fast path! */
     }
@@ -2813,11 +2697,7 @@ void gqa_splitk_f16_stage2_q8_1_kernel(
             float gate = 1.0f;
             if (attn_gate_bf16 != nullptr) {
                 const float gv = ult::bf16_to_f32(attn_gate_bf16[qh]);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 gate = ult::ptx::sigmoid_approx_f32(gv);
-#else
-                gate = 1.0f / (1.0f + __expf(-gv));
-#endif
             }
             s_mult = inv_l * gate;
         }
@@ -3712,15 +3592,15 @@ void launch_gqa_splitk_fused_f16_q8_1(const uint16_t* q, const uint16_t* k, cons
     const int G = n_q / n_kv;
     if (ring_safe && (align & 7u) == 0u && (reinterpret_cast<uintptr_t>(rope_lut) & 15u) == 0u &&
         ((hd == 64 && G == 2) || (hd == 128 && G == 4))) {
-        const int launch_splits = (n_kv == 8) ? 14 : kMaxAttnSplits;
+        const int launch_splits = attn_launch_splits(n_kv);
         if (hd == 64 && G == 2) {
             gqa_splitk_fused_fast_kernel<64, 2, false><<<dim3(n_kv, launch_splits), 256, 0, s>>>(
                 q, k, v, qn, kn, rope_lut, kc, vc, nullptr, nullptr, gate, out_q8,
-                part_acc, part_m, part_l, d_attn_done, d_pos, max_ctx, n_q, n_kv, swa_window, eps, scale, kv_cap, kv_ring_mask);
+                part_acc, part_m, part_l, d_attn_done, d_pos, max_ctx, n_q, n_kv, swa_window, eps, scale, kv_cap, kv_ring_mask, launch_splits);
         } else {
             gqa_splitk_fused_fast_kernel<128, 4, false><<<dim3(n_kv, launch_splits), 256, 0, s>>>(
                 q, k, v, qn, kn, rope_lut, kc, vc, nullptr, nullptr, gate, out_q8,
-                part_acc, part_m, part_l, d_attn_done, d_pos, max_ctx, n_q, n_kv, swa_window, eps, scale, kv_cap, kv_ring_mask);
+                part_acc, part_m, part_l, d_attn_done, d_pos, max_ctx, n_q, n_kv, swa_window, eps, scale, kv_cap, kv_ring_mask, launch_splits);
         }
         return;
     }
@@ -3737,15 +3617,15 @@ void launch_gqa_splitk_fused_q8_q8_1(const uint16_t* q, const uint16_t* k, const
     const int G = n_q / n_kv;
     if (ring_safe && (align & 7u) == 0u && (reinterpret_cast<uintptr_t>(rope_lut) & 15u) == 0u &&
         ((hd == 64 && G == 2) || (hd == 128 && G == 4))) {
-        const int launch_splits = (n_kv == 8) ? 14 : kMaxAttnSplits;
+        const int launch_splits = attn_launch_splits(n_kv);
         if (hd == 64 && G == 2) {
             gqa_splitk_fused_fast_kernel<64, 2, true><<<dim3(n_kv, launch_splits), 256, 0, s>>>(
                 q, k, v, qn, kn, rope_lut, kc_q8, vc_q8, k_scale, v_scale, gate, out_q8,
-                part_acc, part_m, part_l, d_attn_done, d_pos, max_ctx, n_q, n_kv, swa_window, eps, scale, kv_cap, kv_ring_mask);
+                part_acc, part_m, part_l, d_attn_done, d_pos, max_ctx, n_q, n_kv, swa_window, eps, scale, kv_cap, kv_ring_mask, launch_splits);
         } else {
             gqa_splitk_fused_fast_kernel<128, 4, true><<<dim3(n_kv, launch_splits), 256, 0, s>>>(
                 q, k, v, qn, kn, rope_lut, kc_q8, vc_q8, k_scale, v_scale, gate, out_q8,
-                part_acc, part_m, part_l, d_attn_done, d_pos, max_ctx, n_q, n_kv, swa_window, eps, scale, kv_cap, kv_ring_mask);
+                part_acc, part_m, part_l, d_attn_done, d_pos, max_ctx, n_q, n_kv, swa_window, eps, scale, kv_cap, kv_ring_mask, launch_splits);
         }
         return;
     }
@@ -3754,48 +3634,48 @@ void launch_gqa_splitk_fused_q8_q8_1(const uint16_t* q, const uint16_t* k, const
 }
 void launch_gqa_splitk_f16_q8_1(const uint16_t* q, const uint16_t* kc, const uint16_t* vc, float* part_acc, float* part_m, float* part_l, const uint16_t* gate, BlockQ8_1* out_q8, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float scale, cudaStream_t s, int kv_cap, int kv_ring_mask) {
     if (max_ctx <= 0 || n_q <= 0 || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0 || hd <= 0 || hd > 128 || (hd & 31) != 0) return;
-    const int launch_splits = (n_kv == 8) ? 14 : kMaxAttnSplits;
+    const int launch_splits = attn_launch_splits(n_kv);
     const int stage2_threads = (hd >> 5) * 32;
     const bool kv_u2_aligned = (((reinterpret_cast<uintptr_t>(kc) | reinterpret_cast<uintptr_t>(vc)) & 7u) == 0u);
     const int G = n_q / n_kv;
     if (kv_u2_aligned && hd == 64 && G == 2) {
         gqa_splitk_f16_stage1_fast_kernel<64, 2, false><<<dim3(n_kv, launch_splits), 256, 0, s>>>(
-            q, kc, vc, nullptr, nullptr, gate, out_q8, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask);
+            q, kc, vc, nullptr, nullptr, gate, out_q8, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask, launch_splits);
         gqa_splitk_f16_stage2_q8_1_kernel<true><<<n_q, stage2_threads, 0, s>>>(
-            part_acc, part_m, part_l, gate, out_q8, d_pos, max_ctx, n_q, n_kv, hd, swa_window);
+            part_acc, part_m, part_l, gate, out_q8, d_pos, max_ctx, n_q, n_kv, hd, swa_window, launch_splits);
     } else if (kv_u2_aligned && hd == 128 && G == 4) {
         gqa_splitk_f16_stage1_fast_kernel<128, 4, false><<<dim3(n_kv, launch_splits), 256, 0, s>>>(
-            q, kc, vc, nullptr, nullptr, gate, out_q8, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask);
+            q, kc, vc, nullptr, nullptr, gate, out_q8, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask, launch_splits);
         gqa_splitk_f16_stage2_q8_1_kernel<true><<<n_q, stage2_threads, 0, s>>>(
-            part_acc, part_m, part_l, gate, out_q8, d_pos, max_ctx, n_q, n_kv, hd, swa_window);
+            part_acc, part_m, part_l, gate, out_q8, d_pos, max_ctx, n_q, n_kv, hd, swa_window, launch_splits);
     } else {
         gqa_splitk_f16_shared_stage1_kernel<false><<<dim3(n_kv, launch_splits), 256, 0, s>>>(
-            q, kc, vc, nullptr, nullptr, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, hd, swa_window, scale, kv_cap, kv_ring_mask);
+            q, kc, vc, nullptr, nullptr, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, hd, swa_window, scale, kv_cap, kv_ring_mask, launch_splits);
         gqa_splitk_f16_stage2_q8_1_kernel<false><<<n_q, stage2_threads, 0, s>>>(
-            part_acc, part_m, part_l, gate, out_q8, d_pos, max_ctx, n_q, n_kv, hd, swa_window);
+            part_acc, part_m, part_l, gate, out_q8, d_pos, max_ctx, n_q, n_kv, hd, swa_window, launch_splits);
     }
 }
 void launch_gqa_splitk_q8_q8_1(const uint16_t* q, const int8_t* kc_q8, const int8_t* vc_q8, const uint16_t* k_scale, const uint16_t* v_scale, float* part_acc, float* part_m, float* part_l, const uint16_t* gate, BlockQ8_1* out_q8, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float scale, cudaStream_t s, int kv_cap, int kv_ring_mask) {
     if (max_ctx <= 0 || n_q <= 0 || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0 || hd <= 0 || hd > 128 || (hd & 31) != 0) return;
-    const int launch_splits = (n_kv == 8) ? 14 : kMaxAttnSplits;
+    const int launch_splits = attn_launch_splits(n_kv);
     const int stage2_threads = (hd >> 5) * 32;
     const bool kv_u1_aligned = (((reinterpret_cast<uintptr_t>(kc_q8) | reinterpret_cast<uintptr_t>(vc_q8)) & 3u) == 0u);
     const int G = n_q / n_kv;
     if (kv_u1_aligned && hd == 64 && G == 2) {
         gqa_splitk_f16_stage1_fast_kernel<64, 2, true><<<dim3(n_kv, launch_splits), 256, 0, s>>>(
-            q, kc_q8, vc_q8, k_scale, v_scale, gate, out_q8, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask);
+            q, kc_q8, vc_q8, k_scale, v_scale, gate, out_q8, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask, launch_splits);
         gqa_splitk_f16_stage2_q8_1_kernel<true><<<n_q, stage2_threads, 0, s>>>(
-            part_acc, part_m, part_l, gate, out_q8, d_pos, max_ctx, n_q, n_kv, hd, swa_window);
+            part_acc, part_m, part_l, gate, out_q8, d_pos, max_ctx, n_q, n_kv, hd, swa_window, launch_splits);
     } else if (kv_u1_aligned && hd == 128 && G == 4) {
         gqa_splitk_f16_stage1_fast_kernel<128, 4, true><<<dim3(n_kv, launch_splits), 256, 0, s>>>(
-            q, kc_q8, vc_q8, k_scale, v_scale, gate, out_q8, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask);
+            q, kc_q8, vc_q8, k_scale, v_scale, gate, out_q8, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask, launch_splits);
         gqa_splitk_f16_stage2_q8_1_kernel<true><<<n_q, stage2_threads, 0, s>>>(
-            part_acc, part_m, part_l, gate, out_q8, d_pos, max_ctx, n_q, n_kv, hd, swa_window);
+            part_acc, part_m, part_l, gate, out_q8, d_pos, max_ctx, n_q, n_kv, hd, swa_window, launch_splits);
     } else {
         gqa_splitk_f16_shared_stage1_kernel<true><<<dim3(n_kv, launch_splits), 256, 0, s>>>(
-            q, kc_q8, vc_q8, k_scale, v_scale, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, hd, swa_window, scale, kv_cap, kv_ring_mask);
+            q, kc_q8, vc_q8, k_scale, v_scale, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, hd, swa_window, scale, kv_cap, kv_ring_mask, launch_splits);
         gqa_splitk_f16_stage2_q8_1_kernel<false><<<n_q, stage2_threads, 0, s>>>(
-            part_acc, part_m, part_l, gate, out_q8, d_pos, max_ctx, n_q, n_kv, hd, swa_window);
+            part_acc, part_m, part_l, gate, out_q8, d_pos, max_ctx, n_q, n_kv, hd, swa_window, launch_splits);
     }
 }
 void launch_fused_qkv_gate_gemv(const BlockQ4_K* wq, const BlockQ4_K* wk, const void* wv, int wv_is_q6k_soa, const BlockQ4_K* wgate, const BlockQ8_1* xq, uint16_t* out_q, uint16_t* out_k, uint16_t* out_v, uint16_t* out_gate, int dim_q, int dim_kv, int dim_gate, int K, cudaStream_t s) {

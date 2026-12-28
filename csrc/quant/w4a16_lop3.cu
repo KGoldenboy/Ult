@@ -4,6 +4,12 @@
 
 #include <cuda_runtime.h>
 
+#if defined(__CUDA_ARCH__) && !ULT_HAS_FAST_FP16_MATH
+#define ULT_W4_SWIGLU_M4_BLOCKS 5
+#else
+#define ULT_W4_SWIGLU_M4_BLOCKS 6
+#endif
+
 namespace ult::quant::detail {
 
 constexpr int kW4WarpsPerCta = 4;
@@ -26,11 +32,7 @@ __device__ __forceinline__ void stage_w4_x_tile_u4(
         float local_sum  = 0.0f;
         if (valid) {
             const int64_t x_off = (static_cast<int64_t>(g_base) << 7) + static_cast<int64_t>(w_idx << 3);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             const uint4 xv = ult::ptx::ldg_u4(x_bf16 + x_off);
-#else
-            const uint4 xv = *reinterpret_cast<const uint4*>(x_bf16 + x_off);
-#endif
             const float x0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(xv.x & 0xFFFFu)));
             const float x1 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(xv.x >> 16)));
             const float x2 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(xv.y & 0xFFFFu)));
@@ -106,18 +108,22 @@ __global__ __launch_bounds__(kW4Threads, 8) void w4a16_lop3_gemv_bf16_kernel(
                     w_q4 + row_w_off + (static_cast<int64_t>(g_idx) << 4) + (q4_lane << 2);
                 const uint4* x_ptr = s_xh2 + (gl << 4) + (q4_lane << 2);
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 const uint4 w4 = ult::ptx::ldg_u4(w_ptr);
-#else
-                const uint4 w4 = *reinterpret_cast<const uint4*>(w_ptr);
-#endif
+#if ULT_HAS_FAST_FP16_MATH
                 uint32_t acc_h2 = 0u;
                 acc_h2 = ult::quant::dot_word8_lop3_h2(w4.x, x_ptr[0], acc_h2);
                 acc_h2 = ult::quant::dot_word8_lop3_h2(w4.y, x_ptr[1], acc_h2);
                 acc_h2 = ult::quant::dot_word8_lop3_h2(w4.z, x_ptr[2], acc_h2);
                 acc_h2 = ult::quant::dot_word8_lop3_h2(w4.w, x_ptr[3], acc_h2);
-
                 const float dot_centered = ult::quant::h2_sum_to_f32(acc_h2);
+#else
+                float dot_f = 0.0f;
+                dot_f = ult::quant::dot_word8_lop3_f32(w4.x, x_ptr[0], dot_f);
+                dot_f = ult::quant::dot_word8_lop3_f32(w4.y, x_ptr[1], dot_f);
+                dot_f = ult::quant::dot_word8_lop3_f32(w4.z, x_ptr[2], dot_f);
+                dot_f = ult::quant::dot_word8_lop3_f32(w4.w, x_ptr[3], dot_f);
+                const float dot_centered = dot_f;
+#endif
                 const float sc = ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_scales_bf16 + row_sc_off + g_idx)));
                 if (q4_lane == 0) {
                     const float zr = ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_zeros_bf16 + row_sc_off + g_idx)));
@@ -189,13 +195,9 @@ __global__ __launch_bounds__(kW4Threads, 8) void w4a16_lop3_gate_up_swiglu_bf16_
                 const uint4 x2 = x_ptr[2];
                 const uint4 x3 = x_ptr[3];
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 const uint4 wg = ult::ptx::ldg_u4(w_gate_q4 + w_off);
                 const uint4 wu = ult::ptx::ldg_u4(w_up_q4 + w_off);
-#else
-                const uint4 wg = *reinterpret_cast<const uint4*>(w_gate_q4 + w_off);
-                const uint4 wu = *reinterpret_cast<const uint4*>(w_up_q4 + w_off);
-#endif
+#if ULT_HAS_FAST_FP16_MATH
                 uint32_t g_h2 = 0u;
                 g_h2 = ult::quant::dot_word8_lop3_h2(wg.x, x0, g_h2);
                 g_h2 = ult::quant::dot_word8_lop3_h2(wg.y, x1, g_h2);
@@ -207,9 +209,22 @@ __global__ __launch_bounds__(kW4Threads, 8) void w4a16_lop3_gate_up_swiglu_bf16_
                 u_h2 = ult::quant::dot_word8_lop3_h2(wu.y, x1, u_h2);
                 u_h2 = ult::quant::dot_word8_lop3_h2(wu.z, x2, u_h2);
                 u_h2 = ult::quant::dot_word8_lop3_h2(wu.w, x3, u_h2);
-
                 const float g_dot = ult::quant::h2_sum_to_f32(g_h2);
                 const float u_dot = ult::quant::h2_sum_to_f32(u_h2);
+#else
+                float g_f = 0.0f;
+                g_f = ult::quant::dot_word8_lop3_f32(wg.x, x0, g_f);
+                g_f = ult::quant::dot_word8_lop3_f32(wg.y, x1, g_f);
+                g_f = ult::quant::dot_word8_lop3_f32(wg.z, x2, g_f);
+                g_f = ult::quant::dot_word8_lop3_f32(wg.w, x3, g_f);
+                float u_f = 0.0f;
+                u_f = ult::quant::dot_word8_lop3_f32(wu.x, x0, u_f);
+                u_f = ult::quant::dot_word8_lop3_f32(wu.y, x1, u_f);
+                u_f = ult::quant::dot_word8_lop3_f32(wu.z, x2, u_f);
+                u_f = ult::quant::dot_word8_lop3_f32(wu.w, x3, u_f);
+                const float g_dot = g_f;
+                const float u_dot = u_f;
+#endif
                 const float g_sc  = ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_gate_scales_bf16 + row_sc_off + g_idx)));
                 const float u_sc  = ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_up_scales_bf16 + row_sc_off + g_idx)));
                 if (q4_lane == 0) {
@@ -297,11 +312,7 @@ __global__ __launch_bounds__(kW4Threads, 6) void w4a16_lop3_gemv_m4_bf16_kernel(
                 const uint32_t* w_ptr =
                     w_q4 + row_w_off + (static_cast<int64_t>(g_idx) << 4) + (q4_lane << 2);
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 const uint4 w4 = ult::ptx::ldg_u4(w_ptr);
-#else
-                const uint4 w4 = *reinterpret_cast<const uint4*>(w_ptr);
-#endif
                 const float sc = ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_scales_bf16 + row_sc_off + g_idx)));
                 const float z_bias = (q4_lane == 0)
                     ? (8.0f - ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_zeros_bf16 + row_sc_off + g_idx))))
@@ -309,12 +320,20 @@ __global__ __launch_bounds__(kW4Threads, 6) void w4a16_lop3_gemv_m4_bf16_kernel(
 
                 auto accum_tok = [&](int m, float& a) {
                     const uint4* xp = s_xh2[m] + x_off;
+#if ULT_HAS_FAST_FP16_MATH
                     uint32_t ah2 = 0u;
                     ah2 = ult::quant::dot_word8_lop3_h2(w4.x, xp[0], ah2);
                     ah2 = ult::quant::dot_word8_lop3_h2(w4.y, xp[1], ah2);
                     ah2 = ult::quant::dot_word8_lop3_h2(w4.z, xp[2], ah2);
                     ah2 = ult::quant::dot_word8_lop3_h2(w4.w, xp[3], ah2);
                     const float dc = ult::quant::h2_sum_to_f32(ah2);
+#else
+                    float dc = 0.0f;
+                    dc = ult::quant::dot_word8_lop3_f32(w4.x, xp[0], dc);
+                    dc = ult::quant::dot_word8_lop3_f32(w4.y, xp[1], dc);
+                    dc = ult::quant::dot_word8_lop3_f32(w4.z, xp[2], dc);
+                    dc = ult::quant::dot_word8_lop3_f32(w4.w, xp[3], dc);
+#endif
                     if (q4_lane == 0) {
                         a += sc * fmaf(z_bias, s_xsum[m][gl], dc);
                     } else {
@@ -349,7 +368,7 @@ __global__ __launch_bounds__(kW4Threads, 6) void w4a16_lop3_gemv_m4_bf16_kernel(
  *     Sequential gate-then-up passes inside each tile ensure wg and wu are
  *     never simultaneously live in registers (STACK:0, LOCAL:0).
  * ========================================================================= */
-__global__ __launch_bounds__(kW4Threads, 6) void w4a16_lop3_gate_up_swiglu_m4_bf16_kernel(
+__global__ __launch_bounds__(kW4Threads, ULT_W4_SWIGLU_M4_BLOCKS) void w4a16_lop3_gate_up_swiglu_m4_bf16_kernel(
     const uint32_t* __restrict__ w_gate_q4,
     const uint16_t* __restrict__ w_gate_scales_bf16,
     const uint16_t* __restrict__ w_gate_zeros_bf16,
@@ -405,21 +424,25 @@ __global__ __launch_bounds__(kW4Threads, 6) void w4a16_lop3_gate_up_swiglu_m4_bf
 
                 auto eval_matrix = [&](const uint32_t* wq, const uint16_t* ws, const uint16_t* wz,
                                        float& a0, float& a1, float& a2, float& a3) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     const uint4 w4 = ult::ptx::ldg_u4(wq + w_off);
-#else
-                    const uint4 w4 = *reinterpret_cast<const uint4*>(wq + w_off);
-#endif
                     const float sc = ult::finite_or_zero(ult::bf16_to_f32(__ldg(ws + row_sc_off + g_idx)));
                     const float zb = (q4_lane == 0) ? (8.0f - ult::finite_or_zero(ult::bf16_to_f32(__ldg(wz + row_sc_off + g_idx)))) : 0.0f;
                     auto dot_one = [&](int m, float& a) {
                         const uint4* xp = s_xh2[m] + x_off;
+#if ULT_HAS_FAST_FP16_MATH
                         uint32_t ah2 = 0u;
                         ah2 = ult::quant::dot_word8_lop3_h2(w4.x, xp[0], ah2);
                         ah2 = ult::quant::dot_word8_lop3_h2(w4.y, xp[1], ah2);
                         ah2 = ult::quant::dot_word8_lop3_h2(w4.z, xp[2], ah2);
                         ah2 = ult::quant::dot_word8_lop3_h2(w4.w, xp[3], ah2);
                         const float dc = ult::quant::h2_sum_to_f32(ah2);
+#else
+                        float dc = 0.0f;
+                        dc = ult::quant::dot_word8_lop3_f32(w4.x, xp[0], dc);
+                        dc = ult::quant::dot_word8_lop3_f32(w4.y, xp[1], dc);
+                        dc = ult::quant::dot_word8_lop3_f32(w4.z, xp[2], dc);
+                        dc = ult::quant::dot_word8_lop3_f32(w4.w, xp[3], dc);
+#endif
                         a = (q4_lane == 0) ? (a + sc * fmaf(zb, s_xsum[m][gl], dc)) : fmaf(sc, dc, a);
                     };
                     dot_one(0, a0);
@@ -486,7 +509,7 @@ __device__ __forceinline__ void tc_stage_x_async_or_sync(
             if (tok < num_tokens) {
                 const uint8_t* src = reinterpret_cast<const uint8_t*>(
                     x_q8 + static_cast<int64_t>(tok) * static_cast<int64_t>(n_g32) + g_tile) + ch * 16;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_CP_ASYNC
                 ult::ptx::cp_async_cg_16_l2_256(dst, src);
 #else
                 *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
@@ -546,7 +569,7 @@ __device__ __forceinline__ void tc_stage_w_async_or_sync(
             uint8_t* dst = reinterpret_cast<uint8_t*>(s_w[r_loc]) + ch * 16;
             const uint8_t* src = reinterpret_cast<const uint8_t*>(
                 weights + static_cast<int64_t>(clamped_row) * static_cast<int64_t>(n_g32) + g_tile) + ch * 16;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_CP_ASYNC
             ult::ptx::cp_async_cg_16_l2_256(dst, src);
 #else
             *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
@@ -585,7 +608,7 @@ __global__ __launch_bounds__(kTcThreads, 2) void q4_1_tc_m8_bf16_kernel(
     int                           in_features,
     int                           num_tokens
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if ULT_HAS_AMPERE_MMA
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
     const int lane    = tid & 31;
@@ -715,6 +738,63 @@ __global__ __launch_bounds__(kTcThreads, 2) void q4_1_tc_m8_bf16_kernel(
     (void)in_features;
     (void)num_tokens;
 #endif
+}
+
+/* =========================================================================
+ * 2B. Q4_1 M<=8 DP4A fallback for sm_61 (no tensor cores).
+ *     1 warp = 1 output row; 4 lanes per 32-weight block; __dp4a + 4-lane reduce.
+ * ========================================================================= */
+__global__ __launch_bounds__(kTcThreads, 4) void q4_1_dp4a_m8_kernel(
+    const BlockQ4_1* __restrict__ weights,
+    const BlockQ8_1* __restrict__ activations,
+    uint16_t* __restrict__        out_bf16,
+    int                           out_features,
+    int                           in_features,
+    int                           num_tokens
+) {
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int row     = static_cast<int>(blockIdx.x) * kTcWarpsPerCta + warp_id;
+    if (row >= out_features) return;
+
+    const int n_g32  = in_features >> 5;
+    const int t      = lane & 3;       /* word index within a 32-weight block */
+    const int b_lane = lane >> 2;      /* 0..7 blocks per warp step */
+    const BlockQ4_1* row_w = weights + static_cast<int64_t>(row) * static_cast<int64_t>(n_g32);
+    const int64_t n_stride = static_cast<int64_t>(out_features);
+
+    for (int m = 0; m < num_tokens; ++m) {
+        const BlockQ8_1* act_row = activations + static_cast<int64_t>(m) * static_cast<int64_t>(n_g32);
+        float acc = 0.0f;
+        for (int b = b_lane; b < n_g32; b += 8) {
+            const BlockQ4_1& bw = row_w[b];
+            const uint32_t* qs32 = reinterpret_cast<const uint32_t*>(bw.qs);
+            const uint32_t qword = __ldg(qs32 + t);
+            const BlockQ8_1& bx = act_row[b];
+            const int32_t* x32 = reinterpret_cast<const int32_t*>(bx.qs);
+            const int32_t x0 = x32[t];
+            const int32_t x1 = x32[4 + t];
+            int32_t dot = 0;
+#if ULT_HAS_DP4A
+            dot = ult::ptx::dp4a_s32(static_cast<int32_t>(qword & 0x0F0F0F0Fu), x0, dot);
+            dot = ult::ptx::dp4a_s32(static_cast<int32_t>((qword >> 4) & 0x0F0F0F0Fu), x1, dot);
+#endif
+            dot += __shfl_xor_sync(0xffffffffu, dot, 1, 4);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 2, 4);
+            if (t == 0) {
+                const float sc = ult::f16_to_f32(bw.d);
+                const float mn = ult::f16_to_f32(bw.m);
+                const float dx = ult::f16_to_f32(bx.d_f16);
+                const float sx = ult::f16_to_f32(bx.s_f16);
+                acc = fmaf(sc * dx, static_cast<float>(dot), fmaf(mn, sx, acc));
+            }
+        }
+        const float sum = ult::warp_reduce_sum(acc);
+        if (lane == 0) {
+            out_bf16[static_cast<int64_t>(m) * n_stride + row] = ult::f32_to_bf16(sum);
+        }
+    }
 }
 
 static inline ult_status_t cuda_err_to_ult_status(cudaError_t err) {
@@ -900,10 +980,20 @@ ULT_API ult_status_t ult_q4_1_tc_m8_bf16(
         return ULT_ERR_INVALID_ARG;
     }
 
+    const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+    if (!ult::query_device_caps().has_ampere_tc()) {
+        const int64_t grid_dp = (static_cast<int64_t>(out_features) + kTcWarpsPerCta - 1) / kTcWarpsPerCta;
+        if (grid_dp <= 0 || grid_dp > 2147483647LL) return ULT_ERR_INVALID_ARG;
+        q4_1_dp4a_m8_kernel<<<dim3(static_cast<unsigned int>(grid_dp), 1u, 1u),
+                              dim3(static_cast<unsigned int>(kTcThreads), 1u, 1u),
+                              0, cuda_stream>>>(
+            weights, activations, out_bf16, out_features, in_features, num_tokens);
+        return cuda_err_to_ult_status(cudaGetLastError());
+    }
+
     const int64_t grid_x64 = (static_cast<int64_t>(out_features) + 63) / 64;
     if (grid_x64 <= 0 || grid_x64 > 2147483647LL) return ULT_ERR_INVALID_ARG;
     const int grid_x = static_cast<int>(grid_x64);
-    const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
 
     q4_1_tc_m8_bf16_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
                              dim3(static_cast<unsigned int>(kTcThreads), 1u, 1u),

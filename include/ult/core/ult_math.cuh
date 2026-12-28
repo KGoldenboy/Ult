@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include "ult_platform.h"
 
 #if defined(__CUDACC__)
 #  include <cuda_fp16.h>
@@ -35,7 +36,7 @@ ULT_HD float bf16_to_f32(uint16_t bits) {
 }
 
 ULT_HD uint16_t f32_to_bf16(float x) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && ULT_HAS_BF16_CVT
     if ((__float_as_uint(x) & 0x7FFFFFFFu) > 0x7F800000u) {
         return static_cast<uint16_t>(0x7FC0u);
     }

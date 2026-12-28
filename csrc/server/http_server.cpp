@@ -10,12 +10,20 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #pragma comment(lib, "ws2_32.lib")
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -39,17 +47,57 @@ static std::string trim(std::string s) {
 }
 
 #ifdef _WIN32
-static bool send_all(SOCKET s, const char* data, size_t len) {
+using SocketHandle = SOCKET;
+static constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
+static int sock_close(SocketHandle s) { return ::closesocket(s); }
+static int sock_send(SocketHandle s, const char* d, int n) { return ::send(s, d, n, 0); }
+static int sock_recv(SocketHandle s, char* d, int n) { return ::recv(s, d, n, 0); }
+static int sock_setsockopt_int(SocketHandle s, int level, int opt, int val) {
+    return ::setsockopt(s, level, opt, reinterpret_cast<const char*>(&val), sizeof(val));
+}
+static int sock_setsockopt_timeout_ms(SocketHandle s, int opt, int ms) {
+    const DWORD to = static_cast<DWORD>(ms);
+    return ::setsockopt(s, SOL_SOCKET, opt, reinterpret_cast<const char*>(&to), sizeof(to));
+}
+static const char* sock_error_str() {
+    static char buf[32];
+    std::snprintf(buf, sizeof(buf), "%d", ::WSAGetLastError());
+    return buf;
+}
+#else
+using SocketHandle = int;
+static constexpr SocketHandle kInvalidSocket = -1;
+static int sock_close(SocketHandle s) { return ::close(s); }
+static int sock_send(SocketHandle s, const char* d, int n) {
+    return static_cast<int>(::send(s, d, static_cast<size_t>(n), MSG_NOSIGNAL));
+}
+static int sock_recv(SocketHandle s, char* d, int n) { return static_cast<int>(::recv(s, d, static_cast<size_t>(n), 0)); }
+static int sock_setsockopt_int(SocketHandle s, int level, int opt, int val) {
+    return ::setsockopt(s, level, opt, &val, sizeof(val));
+}
+static int sock_setsockopt_timeout_ms(SocketHandle s, int opt, int ms) {
+    timeval tv{};
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    return ::setsockopt(s, SOL_SOCKET, opt, &tv, sizeof(tv));
+}
+static const char* sock_error_str() {
+    static char buf[32];
+    std::snprintf(buf, sizeof(buf), "%d", errno);
+    return buf;
+}
+#endif
+
+static bool send_all(SocketHandle s, const char* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
         const int chunk = static_cast<int>(std::min(len - sent, size_t(1u << 20)));
-        const int n = ::send(s, data + sent, chunk, 0);
+        const int n = sock_send(s, data + sent, chunk);
         if (n <= 0) return false;
         sent += static_cast<size_t>(n);
     }
     return true;
 }
-#endif
 
 } /* namespace */
 
@@ -142,31 +190,37 @@ bool HttpServer::start() {
         return false;
     }
     wsa_init_ = true;
+#else
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
 
-    SOCKET ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (ls == INVALID_SOCKET) return false;
+    SocketHandle ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ls == kInvalidSocket) return false;
 
-    int opt = 1;
-    ::setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+    sock_setsockopt_int(ls, SOL_SOCKET, SO_REUSEADDR, 1);
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(cfg_.port);
     if (::inet_pton(AF_INET, cfg_.host.c_str(), &addr.sin_addr) != 1) {
-        ::closesocket(ls);
+        sock_close(ls);
         return false;
     }
     if (::bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        std::fprintf(stderr, "[HttpServer] bind(%s:%u) failed: %d\n", cfg_.host.c_str(), cfg_.port, ::WSAGetLastError());
-        ::closesocket(ls);
+        std::fprintf(stderr, "[HttpServer] bind(%s:%u) failed: %s\n", cfg_.host.c_str(), cfg_.port, sock_error_str());
+        sock_close(ls);
         return false;
     }
     if (::listen(ls, 16) != 0) {
-        ::closesocket(ls);
+        sock_close(ls);
         return false;
     }
 
+#ifdef _WIN32
     int alen = sizeof(addr);
+#else
+    socklen_t alen = sizeof(addr);
+#endif
     if (::getsockname(ls, reinterpret_cast<sockaddr*>(&addr), &alen) == 0) {
         bound_port_ = ntohs(addr.sin_port);
     } else {
@@ -176,7 +230,7 @@ bool HttpServer::start() {
     listen_sock_ = static_cast<uintptr_t>(ls);
     stop_requested_.store(false, std::memory_order_relaxed);
     running_.store(true, std::memory_order_relaxed);
-    std::printf("[ult_serve] Listening on http://%s:%u (pure C++20 Winsock2, ZERO Python)\n",
+    std::printf("[ult_serve] Listening on http://%s:%u (pure C++20 POSIX/Winsock2 sockets, ZERO Python)\n",
                 cfg_.host.c_str(), bound_port_);
     std::fflush(stdout);
 
@@ -187,31 +241,32 @@ bool HttpServer::start() {
         timeval tv{};
         tv.tv_sec = 0;
         tv.tv_usec = 250000; /* 250 ms poll for clean async-signal-safe shutdown */
+#ifdef _WIN32
         const int sel = ::select(0, &rfds, nullptr, nullptr, &tv);
+#else
+        const int sel = ::select(ls + 1, &rfds, nullptr, nullptr, &tv);
+#endif
         if (sel <= 0) continue;
-        SOCKET cs = ::accept(ls, nullptr, nullptr);
-        if (cs == INVALID_SOCKET) {
+        SocketHandle cs = ::accept(ls, nullptr, nullptr);
+        if (cs == kInvalidSocket) {
             if (stop_requested_.load(std::memory_order_relaxed)) break;
             continue;
         }
         serve_client(static_cast<uintptr_t>(cs));
-        ::closesocket(cs);
+        sock_close(cs);
     }
     stop();
     return true;
-#else
-    return false;
-#endif
 }
 
 void HttpServer::stop() {
     stop_requested_.store(true, std::memory_order_relaxed);
     running_.store(false, std::memory_order_relaxed);
-#ifdef _WIN32
     if (listen_sock_ != ~uintptr_t(0)) {
-        ::closesocket(static_cast<SOCKET>(listen_sock_));
+        sock_close(static_cast<SocketHandle>(listen_sock_));
         listen_sock_ = ~uintptr_t(0);
     }
+#ifdef _WIN32
     if (wsa_init_) {
         ::WSACleanup();
         wsa_init_ = false;
@@ -220,13 +275,10 @@ void HttpServer::stop() {
 }
 
 void HttpServer::serve_client(uintptr_t sock_handle) {
-#ifdef _WIN32
-    SOCKET s = static_cast<SOCKET>(sock_handle);
-    DWORD to = static_cast<DWORD>(cfg_.recv_timeout_ms);
-    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
-    ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
-    int nodelay = 1;
-    ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+    SocketHandle s = static_cast<SocketHandle>(sock_handle);
+    sock_setsockopt_timeout_ms(s, SO_RCVTIMEO, cfg_.recv_timeout_ms);
+    sock_setsockopt_timeout_ms(s, SO_SNDTIMEO, cfg_.recv_timeout_ms);
+    sock_setsockopt_int(s, IPPROTO_TCP, TCP_NODELAY, 1);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(cfg_.recv_timeout_ms);
 
     std::string buf;
@@ -236,7 +288,7 @@ void HttpServer::serve_client(uintptr_t sock_handle) {
 
     while (hdr_end == std::string::npos) {
         if (std::chrono::steady_clock::now() > deadline) return;
-        const int n = ::recv(s, tmp, sizeof(tmp), 0);
+        const int n = sock_recv(s, tmp, static_cast<int>(sizeof(tmp)));
         if (n <= 0) return;
         buf.append(tmp, static_cast<size_t>(n));
         hdr_end = buf.find("\r\n\r\n");
@@ -269,7 +321,7 @@ void HttpServer::serve_client(uintptr_t sock_handle) {
     while (req.body.size() < content_len) {
         if (std::chrono::steady_clock::now() > deadline) return;
         const size_t need = std::min(content_len - req.body.size(), sizeof(tmp));
-        const int n = ::recv(s, tmp, static_cast<int>(need), 0);
+        const int n = sock_recv(s, tmp, static_cast<int>(need));
         if (n <= 0) return;
         req.body.append(tmp, static_cast<size_t>(n));
     }
@@ -349,9 +401,6 @@ void HttpServer::serve_client(uintptr_t sock_handle) {
         << res.body;
     const std::string out = oss.str();
     send_all(s, out.data(), out.size());
-#else
-    (void)sock_handle;
-#endif
 }
 
 } /* namespace ult::server */

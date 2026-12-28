@@ -27,6 +27,28 @@
         "CMAKE_CUDA_ARCHITECTURES": "86",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }
+    },
+    {
+      "name": "linux-sm61",
+      "displayName": "Linux Release (Pascal sm_61)",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ULT_CUDA_ARCH": "61",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "linux-sm86",
+      "displayName": "Linux Release (Ampere sm_86 regression)",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build-sm86",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ULT_CUDA_ARCH": "86",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -39,6 +61,14 @@
       "name": "windows-debug",
       "configurePreset": "windows-debug",
       "targets": ["ult_kernels", "ult_tests"]
+    },
+    {
+      "name": "linux-sm61",
+      "configurePreset": "linux-sm61"
+    },
+    {
+      "name": "linux-sm86",
+      "configurePreset": "linux-sm86"
     }
   ],
   "testPresets": [
@@ -52,6 +82,20 @@
     {
       "name": "windows-debug",
       "configurePreset": "windows-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-sm61",
+      "configurePreset": "linux-sm61",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-sm86",
+      "configurePreset": "linux-sm86",
       "output": {
         "outputOnFailure": true
       }

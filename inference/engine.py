@@ -45,7 +45,7 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-# Ensure sibling modules in E:\polynomial-for-AI\inference are importable
+# Ensure sibling modules in inference are importable
 _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)

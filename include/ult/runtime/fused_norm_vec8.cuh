@@ -56,31 +56,19 @@ void fused_norm_res_rmsnorm_q8_1_vec8_kernel(
         dst[7] = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(p.w >> 16)));
     };
     auto pack_bf16x8 = [](const float (&src)[8]) -> uint4 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         return make_uint4(
             ult::ptx::cvt_rn_bf16x2_f32(src[0], src[1]),
             ult::ptx::cvt_rn_bf16x2_f32(src[2], src[3]),
             ult::ptx::cvt_rn_bf16x2_f32(src[4], src[5]),
             ult::ptx::cvt_rn_bf16x2_f32(src[6], src[7]));
-#else
-        auto p2 = [](float lo, float hi) -> uint32_t {
-            return static_cast<uint32_t>(ult::f32_to_bf16(lo)) |
-                   (static_cast<uint32_t>(ult::f32_to_bf16(hi)) << 16);
-        };
-        return make_uint4(p2(src[0], src[1]), p2(src[2], src[3]), p2(src[4], src[5]), p2(src[6], src[7]));
-#endif
     };
 
     float rb[8];
     float inv_post = 1.0f;
     if constexpr (FusePostNorm) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         const uint4 bp = (gridDim.x >= 64u)
             ? ult::ptx::ldg_u4_cs(b_row + i0)
             : reinterpret_cast<const uint4*>(b_row)[tid];
-#else
-        const uint4 bp = reinterpret_cast<const uint4*>(b_row)[tid];
-#endif
         unpack_u4_bf16(bp, rb);
         float sqp = fmaf(rb[0], rb[0], fmaf(rb[1], rb[1],
                     fmaf(rb[2], rb[2], fmaf(rb[3], rb[3],
@@ -121,13 +109,9 @@ void fused_norm_res_rmsnorm_q8_1_vec8_kernel(
         const uint4 bp_rn = pack_bf16x8(tmp);
         unpack_u4_bf16(bp_rn, bv);
     } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         const uint4 bp = (gridDim.x >= 64u)
             ? ult::ptx::ldg_u4_cs(b_row + i0)
             : reinterpret_cast<const uint4*>(b_row)[tid];
-#else
-        const uint4 bp = reinterpret_cast<const uint4*>(b_row)[tid];
-#endif
         unpack_u4_bf16(bp, bv);
     }
 

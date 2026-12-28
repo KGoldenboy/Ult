@@ -28,13 +28,13 @@ from typing import Optional
 import torch
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
-_INFERENCE_DIR = r"E:\polynomial-for-AI\inference"
+_INFERENCE_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "inference"))
 if _INFERENCE_DIR not in sys.path:
     sys.path.insert(0, _INFERENCE_DIR)
 
 from cuda_runtime import CudaModule, compile_and_load
 
-PTX_CACHE_DIR_QWEN4 = r"E:\polynomial-for-AI\qwen4_moe\.ptx_cache"
+PTX_CACHE_DIR_QWEN4 = os.environ.get("ULT_PTX_CACHE_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ptx_cache")
 
 _WAVE10_CUDA_SRC = r"""
 struct __align__(4) BlockQ8_1 {

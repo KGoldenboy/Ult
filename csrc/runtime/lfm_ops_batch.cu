@@ -538,14 +538,9 @@ void fused_norm_res_rmsnorm_q8_1_batch_kernel(
                     }
                     const float f0 = rb0 * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i2 * 2));
                     const float f1 = rb1 * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i2 * 2 + 1));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     const uint32_t bv01 = ult::ptx::cvt_rn_bf16x2_f32(f0, f1);
                     bv0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bv01 & 0xFFFFu)));
                     bv1 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bv01 >> 16)));
-#else
-                    bv0 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(f0)));
-                    bv1 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(f1)));
-#endif
                 } else {
                     const uint32_t bp = b2[i2];
                     bv0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp & 0xFFFFu)));
@@ -553,16 +548,10 @@ void fused_norm_res_rmsnorm_q8_1_batch_kernel(
                 }
                 v0 = ult::finite_or_zero(v0 + bv0);
                 v1 = ult::finite_or_zero(v1 + bv1);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 const uint32_t vb01 = ult::ptx::cvt_rn_bf16x2_f32(v0, v1);
                 const uint16_t vb0 = static_cast<uint16_t>(vb01 & 0xFFFFu);
                 const uint16_t vb1 = static_cast<uint16_t>(vb01 >> 16);
                 o2[i2] = vb01;
-#else
-                const uint16_t vb0 = ult::f32_to_bf16(v0);
-                const uint16_t vb1 = ult::f32_to_bf16(v1);
-                o2[i2] = static_cast<uint32_t>(vb0) | (static_cast<uint32_t>(vb1) << 16);
-#endif
                 v0 = ult::finite_or_zero(ult::bf16_to_f32(vb0));
                 v1 = ult::finite_or_zero(ult::bf16_to_f32(vb1));
             }
@@ -1133,12 +1122,7 @@ void qk_norm_rope_lut_kv_batch_vec_kernel(
 
     const float2* cs_row = rope_lut + static_cast<size_t>(pos) * static_cast<size_t>(kHalf);
     auto pack_bf16x2 = [](float lo, float hi) -> uint32_t {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         return ult::ptx::cvt_rn_bf16x2_f32(lo, hi);
-#else
-        return static_cast<uint32_t>(ult::f32_to_bf16(lo)) |
-               (static_cast<uint32_t>(ult::f32_to_bf16(hi)) << 16);
-#endif
     };
     auto pack_f16x2 = [](float lo, float hi) -> uint32_t {
         const __half2 h2 = __floats2half2_rn(lo, hi);
@@ -1254,13 +1238,8 @@ void qk_norm_rope_lut_kv_batch_vec_kernel(
                 const float x0 = q0 * inv * __ldg(q_norm_w + tid);
                 const float x1 = q1 * inv * __ldg(q_norm_w + tid + 32);
                 const float2 cs = __ldg(cs_row + tid);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 qh[tid]      = ult::ptx::cvt_rn_bf16_f32(fmaf(x0, cs.x, -x1 * cs.y));
                 qh[tid + 32] = ult::ptx::cvt_rn_bf16_f32(fmaf(x0, cs.y,  x1 * cs.x));
-#else
-                qh[tid]      = ult::f32_to_bf16(fmaf(x0, cs.x, -x1 * cs.y));
-                qh[tid + 32] = ult::f32_to_bf16(fmaf(x0, cs.y,  x1 * cs.x));
-#endif
                 return;
             }
         }
@@ -1376,25 +1355,15 @@ void qk_norm_rope_lut_kv_batch_kernel(
                 const float x0 = q0 * inv * __ldg(q_norm_w + tid);
                 const float x1 = q1 * inv * __ldg(q_norm_w + tid + half);
                 const float2 cs = __ldg(cs_row + tid);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 qh[tid]        = ult::ptx::cvt_rn_bf16_f32(fmaf(x0, cs.x, -x1 * cs.y));
                 qh[tid + half] = ult::ptx::cvt_rn_bf16_f32(fmaf(x0, cs.y,  x1 * cs.x));
-#else
-                qh[tid]        = ult::f32_to_bf16(fmaf(x0, cs.x, -x1 * cs.y));
-                qh[tid + half] = ult::f32_to_bf16(fmaf(x0, cs.y,  x1 * cs.x));
-#endif
             }
             if (head_dim == 128) {
                 const float x0 = q2 * inv * __ldg(q_norm_w + tid + 32);
                 const float x1 = q3 * inv * __ldg(q_norm_w + tid + 96);
                 const float2 cs = __ldg(cs_row + tid + 32);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 qh[tid + 32] = ult::ptx::cvt_rn_bf16_f32(fmaf(x0, cs.x, -x1 * cs.y));
                 qh[tid + 96] = ult::ptx::cvt_rn_bf16_f32(fmaf(x0, cs.y,  x1 * cs.x));
-#else
-                qh[tid + 32] = ult::f32_to_bf16(fmaf(x0, cs.x, -x1 * cs.y));
-                qh[tid + 96] = ult::f32_to_bf16(fmaf(x0, cs.y,  x1 * cs.x));
-#endif
             }
         } else {
             const int kv = h - n_q;
@@ -1724,21 +1693,13 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
                     const uint2* vp = v_u2 + static_cast<size_t>(lo + wid) * kU2Row + lid;
 #pragma unroll 2
                     for (int t = lo + wid; t < hi; t += 8, kp += 8 * kU2Row, vp += 8 * kU2Row) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         step_f16(ult::ptx::ldg_u2_cs(kp), ult::ptx::ldg_u2_cs(vp));
-#else
-                        step_f16(__ldg(kp), __ldg(vp));
-#endif
                     }
                 } else {
                     for (int t = lo + wid; t < hi; t += 8) {
                         const int ts = t & kv_ring_mask;
                         const size_t u2_off = static_cast<size_t>(ts) * kU2Row + lid;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         step_f16(ult::ptx::ldg_u2_cs(k_u2 + u2_off), ult::ptx::ldg_u2_cs(v_u2 + u2_off));
-#else
-                        step_f16(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off));
-#endif
                     }
                 }
             } else {
@@ -1773,21 +1734,13 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
                     const uint16_t* vsp = v_sc_head + (lo + wid);
 #pragma unroll 2
                     for (int t = lo + wid; t < hi; t += 8, kp += 8 * kU2Row, vp += 8 * kU2Row, ksp += 8, vsp += 8) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         step_q8(ult::ptx::ldg_u32_cs(kp), ult::ptx::ldg_u32_cs(vp), __ldg(ksp), __ldg(vsp));
-#else
-                        step_q8(__ldg(kp), __ldg(vp), __ldg(ksp), __ldg(vsp));
-#endif
                     }
                 } else {
                     for (int t = lo + wid; t < hi; t += 8) {
                         const int ts = t & kv_ring_mask;
                         const size_t u2_off = static_cast<size_t>(ts) * kU2Row + lid;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         step_q8(ult::ptx::ldg_u32_cs(k_u1 + u2_off), ult::ptx::ldg_u32_cs(v_u1 + u2_off), __ldg(k_sc_head + ts), __ldg(v_sc_head + ts));
-#else
-                        step_q8(__ldg(k_u1 + u2_off), __ldg(v_u1 + u2_off), __ldg(k_sc_head + ts), __ldg(v_sc_head + ts));
-#endif
                     }
                 }
             }
@@ -1861,22 +1814,14 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
                     const uint2* vp = v_u2 + static_cast<size_t>(t_base + sub) * kU2Row + sl;
 #pragma unroll 2
                     for (; t_base + 1 < hi; t_base += 16, kp += 16 * kU2Row, vp += 16 * kU2Row) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         step_f16_hd64(ult::ptx::ldg_u2_cs(kp), ult::ptx::ldg_u2_cs(vp));
-#else
-                        step_f16_hd64(__ldg(kp), __ldg(vp));
-#endif
                     }
                 } else {
 #pragma unroll 2
                     for (; t_base + 1 < hi; t_base += 16) {
                         const int ts = (t_base + sub) & kv_ring_mask;
                         const size_t u2_off = static_cast<size_t>(ts) * kU2Row + sl;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         step_f16_hd64(ult::ptx::ldg_u2_cs(k_u2 + u2_off), ult::ptx::ldg_u2_cs(v_u2 + u2_off));
-#else
-                        step_f16_hd64(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off));
-#endif
                     }
                 }
                 if (t_base < hi) {
@@ -1887,13 +1832,8 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
                     if (valid) {
                         const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
                         const size_t u2_off = static_cast<size_t>(ts) * kU2Row + sl;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         const uint2 ku = ult::ptx::ldg_u2_cs(k_u2 + u2_off);
                         const uint2 vu = ult::ptx::ldg_u2_cs(v_u2 + u2_off);
-#else
-                        const uint2 ku = __ldg(k_u2 + u2_off);
-                        const uint2 vu = __ldg(v_u2 + u2_off);
-#endif
                         const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
                         const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
                         kx0 = __low2float(kh0); ky0 = __high2float(kh0);
@@ -1958,22 +1898,14 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
                     const uint16_t* vsp = v_sc_head + t0;
 #pragma unroll 2
                     for (; t_base + 1 < hi; t_base += 16, kp += 16 * kU2Row, vp += 16 * kU2Row, ksp += 16, vsp += 16) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         step_q8_hd64(ult::ptx::ldg_u32_cs(kp), ult::ptx::ldg_u32_cs(vp), __ldg(ksp), __ldg(vsp));
-#else
-                        step_q8_hd64(__ldg(kp), __ldg(vp), __ldg(ksp), __ldg(vsp));
-#endif
                     }
                 } else {
 #pragma unroll 2
                     for (; t_base + 1 < hi; t_base += 16) {
                         const int ts = (t_base + sub) & kv_ring_mask;
                         const size_t u2_off = static_cast<size_t>(ts) * kU2Row + sl;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         step_q8_hd64(ult::ptx::ldg_u32_cs(k_u1 + u2_off), ult::ptx::ldg_u32_cs(v_u1 + u2_off), __ldg(k_sc_head + ts), __ldg(v_sc_head + ts));
-#else
-                        step_q8_hd64(__ldg(k_u1 + u2_off), __ldg(v_u1 + u2_off), __ldg(k_sc_head + ts), __ldg(v_sc_head + ts));
-#endif
                     }
                 }
                 if (t_base < hi) {
@@ -1984,13 +1916,8 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
                     if (valid) {
                         const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
                         const size_t u2_off = static_cast<size_t>(ts) * kU2Row + sl;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         ku = ult::ptx::ldg_u32_cs(k_u1 + u2_off);
                         vu = ult::ptx::ldg_u32_cs(v_u1 + u2_off);
-#else
-                        ku = __ldg(k_u1 + u2_off);
-                        vu = __ldg(v_u1 + u2_off);
-#endif
                         k_sc_u = __ldg(k_sc_head + ts);
                         v_sc_u = __ldg(v_sc_head + ts);
                     }
@@ -2063,11 +1990,7 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
         float gate = 1.0f;
         if (attn_gate_bf16 != nullptr) {
             const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + static_cast<size_t>(m) * n_q + qh));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             gate = ult::ptx::sigmoid_approx_f32(gv);
-#else
-            gate = 1.0f / (1.0f + __expf(-gv));
-#endif
         }
         const float mult = inv_l * gate;
         const int d = (wid << 5) + lid;
@@ -2262,11 +2185,7 @@ void gqa_causal_batch_f16_q8_1_kernel(
         float gate = 1.0f;
         if (attn_gate_bf16 != nullptr) {
             const float gv = ult::bf16_to_f32(attn_gate_bf16[static_cast<size_t>(m) * n_q + qh]);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             gate = ult::ptx::sigmoid_approx_f32(gv);
-#else
-            gate = 1.0f / (1.0f + __expf(-gv));
-#endif
         }
         const float mult = inv_l * gate;
         const int d = (wid << 5) + lid;
@@ -2510,6 +2429,10 @@ __device__ __forceinline__ void stage_q8_batch_soa64(
 
 template <int Tag, typename KernelFn>
 inline void enable_max_smem_carveout_once_b(KernelFn fn, size_t dyn_smem_bytes) {
+    const ult::DeviceCaps& caps = ult::query_device_caps();
+    if (dyn_smem_bytes > 49152u && caps.max_smem_per_block_optin < static_cast<int>(dyn_smem_bytes)) {
+        return;
+    }
     thread_local int cached_dev = -1;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -2528,25 +2451,10 @@ inline void enable_max_smem_carveout_once_b(KernelFn fn, size_t dyn_smem_bytes) 
     }
 }
 
-/* Wave 8: Dynamic SM count query cached per device (fallback 28 on RTX 3060). */
+/* Wave 8: Dynamic SM count query via Wave 1 cached DeviceCaps (fallback 28 if unavailable). */
 inline int gpu_sm_count_batch() {
-    thread_local int cached_dev = -1;
-    thread_local int cached_sms = 28;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return 28;
-    }
-    if (dev != cached_dev) {
-        int sms = 0;
-        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
-            (void)cudaGetLastError();
-            return 28;
-        }
-        cached_sms = sms;
-        cached_dev = dev;
-    }
-    return cached_sms;
+    const int sms = ult::query_device_caps().num_sms;
+    return (sms > 0) ? sms : 28;
 }
 
 /* Wave 10: Bank-free 16-lane sub-warp Q4_K hoisted-nibble dot (SmallK, n_blocks <= 4) for M=1..8. */
@@ -4334,7 +4242,8 @@ void launch_fused_qkv_gate_gemv_m16(const BlockQ4_K* wq, const BlockQ4_K* wk, co
     if (total_rows <= 0) return;
     const int n_blocks = K >> 8;
     const int sms = gpu_sm_count_batch();
-    const bool use_tcb = (total_rows > 1024) && (((dim_q | dim_kv | dim_gate) & 7) == 0);
+    const bool use_tcb = ult::query_device_caps().has_ampere_tc() &&
+                         (total_rows > 1024) && (((dim_q | dim_kv | dim_gate) & 7) == 0);
     if (n_blocks <= 4) {
         if (use_tcb) {
             constexpr int kDynSmem = 25152; /* 16384 + 2048 + 4 * 1680 */
@@ -4382,8 +4291,9 @@ void launch_q4k_swiglu_q8_1_m16(const BlockQ4_K* wg, const BlockQ4_K* wu, const 
     const int n_out_blks = out_features >> 5;
     const int n_blocks = K >> 8;
     const int sms = gpu_sm_count_batch();
+    const bool use_tcb = ult::query_device_caps().has_ampere_tc();
     if (n_blocks <= 4) {
-        if (out_features >= 1024) {
+        if (use_tcb && out_features >= 1024) {
             constexpr int kDynSmem = 23056; /* 16384 + 2048 + 4608 + 16 */
             const int cap = sms * 4;
             const int gx = (n_out_blks < cap) ? n_out_blks : cap;
@@ -4396,7 +4306,7 @@ void launch_q4k_swiglu_q8_1_m16(const BlockQ4_K* wg, const BlockQ4_K* wu, const 
             gemv_q4k_swiglu_q8_1_m16_kernel<true><<<gx, 128, 0, s>>>(wg, wu, xq, out_q8, out_features, n_blocks, M);
         }
     } else {
-        if (out_features >= 1024) {
+        if (use_tcb && out_features >= 1024) {
             constexpr int kDynSmem = 50176; /* 32768 + 4096 + 9216 + 4096 (2x = 100,352 B <= 101,376 B) */
             enable_max_smem_carveout_once_b<27>(gemv_q4k_swiglu_q8_1_m16_tcb_warp_kernel<false>, kDynSmem);
             const int cap = sms * 2;
